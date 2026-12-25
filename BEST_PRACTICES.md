@@ -429,7 +429,7 @@ A formatting hook (`postToolUse` running Prettier on edited files) is a good add
       "args": [
         "-y", "@salesforce/mcp",
         "--orgs", "DEFAULT_TARGET_ORG",
-        "--toolsets", "sobjects,data,testing,code-analysis,lwc-experts"
+        "--toolsets", "data,testing,code-analysis,lwc-experts"
       ]
     }
   }
@@ -440,7 +440,7 @@ A formatting hook (`postToolUse` running Prettier on edited files) is a good add
 
 - **`--orgs DEFAULT_TARGET_ORG` in committed files**, not a username. Each developer's default org (`sf config set target-org …`) is then used. Org usernames don't belong in Git, and nobody's default should be production. The Inspector's MCP tab writes the username it detects: replace it with `DEFAULT_TARGET_ORG` before committing. Never use `ALLOW_ALL_ORGS` in a shared file.
 - **Enable only the toolsets you use.** Every tool adds to the request and widens what the agent can do. `core` is always on. Use the names your server version lists (the Inspector's **⟳ from server** shows them).
-- **Think twice about `deploy-retrieve`.** Its deploy tool is an MCP tool call, not a shell command, so the `block-prod-deploy` hook above (which checks shell commands) does not see it. Without that toolset, deploys go through `sf project deploy` in the terminal, where the hook applies. If you enable it, rely on `DEFAULT_TARGET_ORG` pointing to a non-production org, and extend the hook to MCP tool names.
+- **Think twice about `metadata`.** Its deploy tool is an MCP tool call, not a shell command, so the `block-prod-deploy` hook above (which checks shell commands) does not see it. Without that toolset, deploys go through `sf project deploy` in the terminal, where the hook applies. If you enable it, rely on `DEFAULT_TARGET_ORG` pointing to a non-production org, and extend the hook to MCP tool names.
 - **No `--allow-non-ga-tools` in shared config.** Pilot and beta tools belong in a personal configuration.
 - **Pin the version** (`@salesforce/mcp@x.y.z`) when the team needs reproducible behaviour; leave it unpinned to follow updates.
 - **Claude Code** uses `.mcp.json` at the root with the same arguments under `mcpServers`. The Inspector can write both.

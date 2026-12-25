@@ -41,7 +41,7 @@ graph TD
 
     subgraph external["External Systems"]
         GH["GitHub API\nforcedotcom/sf-skills"]
-        SF["Salesforce CLI\nsf org display"]
+        SF["Salesforce CLI\nsf config / alias / org auth"]
         FS["Workspace\nFilesystem"]
     end
 
@@ -428,8 +428,11 @@ sequenceDiagram
     Dev->>WV: select toolsets / tools
     Dev->>WV: click Install for Workspace
     WV->>EH: { type: 'installMcp', target, toolsets, tools, allowNonGa }
-    EH->>CLI: sf org display --json
+    EH->>CLI: sf config get target-org --json + sf alias list --json
     CLI-->>EH: { username }
+    EH->>CLI: sf org auth show-access-token --target-org username --json
+    CLI-->>EH: { accessToken, warnings } [validity only, token discarded]
+    EH-->>WV: { type: 'mcpInstallLog', entries[], installing } [after each step]
     EH->>EH: build MCP JSON config
     EH->>FS: write/merge .vscode/mcp.json or .mcp.json
     EH-->>WV: { type: 'data', mcpFiles[] } [refresh]
@@ -443,19 +446,19 @@ The extension documents 15 toolsets. Non-GA tools require `--allow-non-ga-tools`
 |---|---|---|
 | `core` | yes | — |
 | `orgs` | | `create_scratch_org`, `delete_org`, `open_org`, `create_org_snapshot` |
-| `deploy-retrieve` | | — |
-| `apex` | | — |
+| `metadata` | | — |
 | `data` | | — |
-| `sobjects` | | — |
-| `code-analysis` | | `create-custom-rule`, `generate_xpath_prompt` |
-| `source-tracking` | | — |
-| `documentation` | | — |
-| `agent` | | — |
+| `users` | | — |
 | `testing` | | — |
-| `flow` | | — |
-| `template` | | — |
+| `code-analysis` | | `create_custom_rule`, `get_ast_nodes_to_generate_xpath` |
+| `aura-experts` | | — |
 | `lwc-experts` | | `explore_slds_blueprints`, `guide_slds_blueprints`, `guide_utam_generation`, `guide_slds_styling`, `explore_slds_styling`, `orchestrate_lwc_slds2_uplift` |
+| `mobile` | | — |
+| `mobile-core` | | — |
+| `devops` | | — |
 | `enrichment` | | `enrich_metadata` |
+| `experts-validation` | | — |
+| `scale-products` | | — |
 
 **Generated config — Claude Code (`.mcp.json`)**:
 
@@ -466,7 +469,7 @@ The extension documents 15 toolsets. Non-GA tools require `--allow-non-ga-tools`
       "command": "npx",
       "args": ["-y", "@salesforce/mcp",
                "--orgs", "devhub@example.com",
-               "--toolsets", "core,apex,deploy-retrieve",
+               "--toolsets", "data,metadata,testing",
                "--allow-non-ga-tools"]
     }
   }
@@ -483,7 +486,7 @@ The extension documents 15 toolsets. Non-GA tools require `--allow-non-ga-tools`
       "command": "npx",
       "args": ["-y", "@salesforce/mcp",
                "--orgs", "devhub@example.com",
-               "--toolsets", "core,apex,deploy-retrieve"]
+               "--toolsets", "data,metadata,testing"]
     }
   }
 }

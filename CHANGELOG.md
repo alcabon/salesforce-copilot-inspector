@@ -6,6 +6,34 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 
+## [0.5.0]
+
+### Added
+
+- Salesforce Skills Library: new **All / Installed** toggle in the toolbar, to list every skill or only the installed ones. It combines with the search
+- MCP tab: **Installation log** under the two "Install for Workspace" buttons, showing each step (selection, `sf` commands, default org, access check, file written)
+- MCP tab: **Help** button next to each "Install for Workspace" button, explaining what it does, what it writes and what to do next
+- MCP tab: **Test** button next to **⟳ from server**, checking each prerequisite (Node.js, npx, a temporary server that starts, default org)
+- MCP tab: **Help** button next to **⟳ from server**, explaining what it does and needs; **Run Server** is not a prerequisite
+
+### Changed
+
+- MCP tab: org access is verified with `sf org auth show-access-token --target-org <org> --json` instead of `sf org display`, which now redacts the token. The token is never displayed, logged or saved. The default username comes from `sf config get target-org` and `sf alias list`
+- MCP tab: **⟳ from server** no longer needs a default org, shows its progress, and waits up to 2 minutes (instead of 1) for the first server start
+
+### Fixed
+
+- MCP tab: installing no longer overwrites a config file that is not valid JSON (its other servers were lost); the error is reported and the file is left untouched
+- MCP tab: after **⟳ from server**, the always-on tools `get_username` and `resume_tool_operation` are listed under **core** only, no longer under every toolset
+- MCP tab: when **⟳ from server** fails, it names the failed prerequisite and the reason instead of only "Could not query the MCP server"
+- MCP tab: the "Select at least one toolset or tool" warning is now visible
+- MCP tab: after an install, the selection is restored exactly from the file just written, so the second install button installs the same toolsets and tools
+- MCP tab: the **Run Server** button and the server details are no longer cut off in a narrow sidebar
+- MCP tab: **CHECK** accepts `DEFAULT_TARGET_ORG`, reports an expired org session, and tests the Node.js found on the PATH instead of the one embedded in VS Code
+- Initialize Project Configuration: the generated `.vscode/mcp.json` no longer lists `sobjects`, a toolset that `@salesforce/mcp` does not have and that prevented the server from starting
+- Docs: toolset names and examples now match `@salesforce/mcp` 0.30
+- Salesforce Skills Library: ↻ Refresh keeps the current search applied instead of listing every skill while the search box still holds text
+
 ## [0.4.0]
 
 ### Added

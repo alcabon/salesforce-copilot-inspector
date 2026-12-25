@@ -20,7 +20,22 @@ import {
 	getProjectInitFiles,
 	previewProjectInit,
 	createProjectInitFiles,
+	MCP_DISCOVER_HELP,
+	MCP_INSTALL_HELP,
+	MCP_TOOLSETS,
+	buildLiveToolsets,
+	checkMcpPrerequisites,
+	explainMcpServerFailure,
+	isSupportedNodeVersion,
+	installMcpServer,
+	isSafeOrgName,
+	mergeMcpConfig,
+	readOrgAccess,
+	redactAccessTokens,
+	resolveOrgFromCliOutput,
 	type CheckResult,
+	type McpInstallTarget,
+	type SfRunResult,
 } from '../extension';
 
 // ---------------------------------------------------------------------------
@@ -736,7 +751,11 @@ suite('Initialize Project Configuration', () => {
 			assert.ok(files.some(f => f.path === script), `${script} is generated`);
 		}
 		const mcp = JSON.parse(files.find(f => f.path === '.vscode/mcp.json')!.content);
-		assert.ok(mcp.servers['Salesforce DX'].args.includes('DEFAULT_TARGET_ORG'));
+		const args: string[] = mcp.servers['Salesforce DX'].args;
+		assert.ok(args.includes('DEFAULT_TARGET_ORG'));
+		for (const name of args[args.indexOf('--toolsets') + 1].split(',')) {
+			assert.ok(MCP_TOOLSETS.some(t => t.name === name), `unknown toolset ${name}`);
+		}
 	});
 
 	test('preview flags existing files; create never overwrites and ignores unknown paths', () => {
@@ -753,5 +772,210 @@ suite('Initialize Project Configuration', () => {
 		assert.strictEqual(fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8'), 'mine');
 		assert.ok(!fs.existsSync(path.join(root, '..', 'outside.txt')));
 		assert.ok(!fs.existsSync(path.join(root, '.github')), 'unselected files are not created');
+	});
+});
+
+// ---------------------------------------------------------------------------
+// MCP tab — "Install for Workspace"
+// ---------------------------------------------------------------------------
+
+suite('MCP install', () => {
+	const TOKEN = '00D000000000000!AQEAQFakeFakeFake.Fake_Token123';
+	const ARGS = ['-y', '@salesforce/mcp', '--orgs', 'user@org.com', '--toolsets', 'data'];
+	const CONFIG = JSON.stringify({ status: 0, result: [{ name: 'target-org', value: 'dev' }] });
+	const ALIASES = JSON.stringify({ status: 0, result: [{ alias: 'other', value: 'x@y.z' }, { alias: 'dev', value: 'user@org.com' }] });
+	const token = (warnings: string[] = []) => ({ ok: true, stderr: '', stdout: JSON.stringify({ status: 0, result: { accessToken: TOKEN }, warnings }) });
+	const NO_AUTH = { ok: false, stderr: '', stdout: JSON.stringify({ status: 2, message: 'Parsing --target-org \n\tNo authorization information found for user@org.com.\nSee more help with --help' }) };
+
+	let root: string;
+	let commands: string[];
+	let lines: string[];
+	setup(() => { root = makeTempDir(); commands = []; lines = []; });
+	teardown(() => fs.rmSync(root, { recursive: true, force: true }));
+
+	const install = (target: McpInstallTarget, access: SfRunResult = token(), over: { toolsets?: string[]; config?: string } = {}) =>
+		installMcpServer(
+			root,
+			{ target, toolsets: over.toolsets ?? ['data', 'testing'], tools: [], allowNonGa: true },
+			(level, text) => lines.push(`${level}: ${text}`),
+			async (args) => {
+				commands.push(args);
+				if (args.startsWith('config get')) { return { ok: true, stderr: '', stdout: over.config ?? CONFIG }; }
+				if (args.startsWith('alias list')) { return { ok: true, stderr: '', stdout: ALIASES }; }
+				return access;
+			},
+		);
+	const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(root, ...p), 'utf8'));
+
+	test('resolveOrgFromCliOutput resolves aliases, usernames and a missing default org', () => {
+		assert.deepStrictEqual(resolveOrgFromCliOutput(CONFIG, ALIASES), { username: 'user@org.com', alias: 'dev' });
+		assert.deepStrictEqual(resolveOrgFromCliOutput(CONFIG.replace('dev', 'a@b.c'), ALIASES), { username: 'a@b.c' });
+		assert.strictEqual(resolveOrgFromCliOutput('{"status":0,"result":[{"name":"target-org"}]}', ALIASES), null);
+		assert.strictEqual(resolveOrgFromCliOutput('not json', ''), null);
+	});
+
+	test('readOrgAccess tells valid, stale, unsupported and failed access apart', () => {
+		assert.strictEqual(readOrgAccess(token(['This command exposes a sensitive Access Token'])).state, 'valid');
+		assert.strictEqual(readOrgAccess(token(['Unable to refresh auth for org. Access token may be stale.'])).state, 'stale');
+		assert.strictEqual(readOrgAccess({ ok: false, stdout: '', stderr: 'Warning: org auth show-access-token is not a sf command.' }).state, 'unsupported');
+		assert.deepStrictEqual(readOrgAccess(NO_AUTH), { state: 'error', message: 'No authorization information found for user@org.com.' });
+	});
+
+	test('access tokens are masked and unsafe org names rejected', () => {
+		assert.strictEqual(redactAccessTokens(`a "${TOKEN}" b`), 'a "[access token hidden]" b');
+		assert.ok(isSafeOrgName('first.last+dev@org-x.com'));
+		for (const bad of ['', '-x', 'a"&calc', 'a;b', '$(x)', '%PATH%', 'a\nb']) { assert.ok(!isSafeOrgName(bad), bad); }
+	});
+
+	test('VS Code: verifies access with show-access-token and writes .vscode/mcp.json', async () => {
+		const result = await install('vscode');
+		assert.ok(result.ok);
+		assert.deepStrictEqual(commands, ['config get target-org --json', 'alias list --json', 'org auth show-access-token --target-org "user@org.com" --json']);
+		assert.deepStrictEqual(read('.vscode', 'mcp.json'), { servers: { 'Salesforce DX': {
+			type: 'stdio', command: 'npx', args: ['-y', '@salesforce/mcp', '--orgs', 'user@org.com', '--toolsets', 'data,testing', '--allow-non-ga-tools'],
+		} } });
+		assert.ok(!fs.existsSync(path.join(root, '.mcp.json')));
+	});
+
+	test('Claude Code: writes .mcp.json; the token is in neither the log nor the file', async () => {
+		assert.ok((await install('claudecode')).ok);
+		const entry = read('.mcp.json').mcpServers['Salesforce DX'];
+		assert.strictEqual(entry.command, 'npx');
+		assert.ok(!('type' in entry));
+		assert.ok(!lines.join('\n').includes(TOKEN));
+		assert.ok(!fs.readFileSync(path.join(root, '.mcp.json'), 'utf8').includes(TOKEN));
+		assert.ok(lines.some(l => l.startsWith('ok: .mcp.json written')));
+	});
+
+	test('a stale session is logged as a warning and the file is still written', async () => {
+		assert.ok((await install('claudecode', token(['Access token may be stale.']))).ok);
+		assert.ok(lines.some(l => l.startsWith('warn: Org access not confirmed')));
+	});
+
+	test('no selection, no default org or no authorization: nothing is written', async () => {
+		assert.ok(!(await install('vscode', token(), { toolsets: [] })).ok);
+		assert.strictEqual(commands.length, 0);
+		assert.ok(!(await install('vscode', token(), { config: '{"status":0,"result":[]}' })).ok);
+		assert.ok(!(await install('vscode', NO_AUTH)).ok);
+		assert.strictEqual(fs.readdirSync(root).length, 0);
+		assert.strictEqual(lines.filter(l => l.startsWith('error: ')).length, 3);
+	});
+
+	test('an invalid config file is reported and left untouched', async () => {
+		const file = path.join(root, '.mcp.json');
+		fs.writeFileSync(file, '{ "mcpServers": { "mine": {}, } ', 'utf8');
+		assert.ok(!(await install('claudecode')).ok);
+		assert.strictEqual(fs.readFileSync(file, 'utf8'), '{ "mcpServers": { "mine": {}, } ');
+	});
+
+	test('mergeMcpConfig keeps other servers and settings, and replaces its own entry', () => {
+		const merged = mergeMcpConfig('vscode', '\uFEFF{ // note\n "inputs": [], "servers": { "mine": { "url": "https://a.b" }, "Salesforce DX": { "args": ["old"] } } }', ARGS);
+		assert.deepStrictEqual(JSON.parse(merged.text), {
+			inputs: [], servers: { mine: { url: 'https://a.b' }, 'Salesforce DX': { type: 'stdio', command: 'npx', args: ARGS } },
+		});
+		assert.deepStrictEqual([merged.replaced, merged.otherServers, merged.commentsLost], [true, ['mine'], true]);
+		assert.throws(() => mergeMcpConfig('vscode', '[]', ARGS));
+		assert.throws(() => mergeMcpConfig('vscode', '{"servers": []}', ARGS));
+	});
+
+	test('both install buttons have a complete help popup', () => {
+		for (const target of ['vscode', 'claudecode'] as const) {
+			const help = MCP_INSTALL_HELP[target];
+			assert.ok(help.title && help.summary);
+			assert.ok(help.sections.every(s => s.text || s.items?.length || s.code));
+			assert.ok(JSON.stringify(help).includes('sf org auth show-access-token'));
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// MCP tab — "⟳ from server" prerequisites
+// ---------------------------------------------------------------------------
+
+suite('MCP toolset discovery prerequisites', () => {
+	const sf = async (args: string): Promise<SfRunResult> => ({
+		ok: true, stderr: '',
+		stdout: args.startsWith('config') ? '{"status":0,"result":[{"value":"a@b.c"}]}'
+			: args.startsWith('alias') ? '{"status":0,"result":[]}'
+			: '{"status":0,"result":{"accessToken":"00Dx"},"warnings":[]}',
+	});
+	const noOrg = async (): Promise<SfRunResult> => ({ ok: true, stderr: '', stdout: '{"status":0,"result":[]}' });
+	const run = async (over: { node?: string | null; npx?: string | null; list?: { tools: string[] } | { error: string }; sf?: typeof sf } = {}, withOrg = true) => {
+		let started = 0;
+		const states: string[] = [];
+		const result = await checkMcpPrerequisites('.', c => states.push(c.map(x => x.state).join()), withOrg, {
+			read: async (cmd) => cmd.startsWith('node') ? (over.node === undefined ? 'v22.12.0' : over.node) : (over.npx === undefined ? '11.0.0' : over.npx),
+			list: async () => { started++; return over.list ?? { tools: ['get_username'] }; },
+			sf: over.sf ?? sf,
+		});
+		return { ...result, started, states, by: Object.fromEntries(result.checks.map(c => [c.id, c.state])) };
+	};
+
+	test('isSupportedNodeVersion follows the @salesforce/mcp requirement', () => {
+		for (const v of ['v20.19.0', 'v22.12.0', 'v24.1.0', 'v26.2.0']) { assert.ok(isSupportedNodeVersion(v), v); }
+		for (const v of ['v18.20.0', 'v20.18.3', 'v22.11.0', '', 'abc']) { assert.ok(!isSupportedNodeVersion(v), v); }
+	});
+
+	test('everything available: tools are returned and progress is reported', async () => {
+		const r = await run();
+		assert.deepStrictEqual(r.gaTools, ['get_username']);
+		assert.deepStrictEqual(r.by, { node: 'ok', npx: 'ok', server: 'ok', org: 'ok' });
+		assert.strictEqual(r.states[0], 'running,running,running,running');
+	});
+
+	test('missing or old Node.js, or missing npx: the server is not started', async () => {
+		for (const over of [{ node: null }, { node: 'v18.0.0' }, { npx: null }]) {
+			const r = await run(over);
+			assert.strictEqual(r.gaTools, null);
+			assert.strictEqual(r.started, 0);
+			assert.strictEqual(r.by.server, 'skipped');
+		}
+	});
+
+	test('no default org is only a warning, and is not checked by "from server"', async () => {
+		const r = await run({ sf: noOrg });
+		assert.strictEqual(r.by.org, 'warn');
+		assert.ok(r.gaTools);
+		assert.ok(!('org' in (await run({}, false)).by));
+	});
+
+	test('a server that does not start is reported with its reason', async () => {
+		const r = await run({ list: { error: 'because' } });
+		assert.strictEqual(r.gaTools, null);
+		assert.deepStrictEqual(r.checks.find(c => c.id === 'server'), { id: 'server', label: 'Temporary server', state: 'error', detail: 'because' });
+	});
+
+	test('explainMcpServerFailure names the network, registry, timeout and exit causes', () => {
+		assert.match(explainMcpServerFailure({ kind: 'exit', code: 1, stderr: 'npm error code ENOTFOUND' }), /npm registry/);
+		assert.match(explainMcpServerFailure({ kind: 'timeout', seconds: 120, stderr: 'npm error code ECONNREFUSED' }), /npm registry/);
+		assert.match(explainMcpServerFailure({ kind: 'exit', code: 1, stderr: 'npm error code E404' }), /refused/);
+		assert.match(explainMcpServerFailure({ kind: 'timeout', seconds: 120 }), /within 120 s/);
+		assert.match(explainMcpServerFailure({ kind: 'exit', code: 2, stderr: 'starting\n Error: bad flag\nbye' }), /exit code 2\): Error: bad flag/);
+	});
+
+	test('buildLiveToolsets lists the core tools under core only', () => {
+		const core = ['resume_tool_operation', 'get_username'];
+		const toolsOf = (probed: Array<{ name: string; tools: string[] | null }>, name: string) =>
+			buildLiveToolsets(probed, [...core, 'list_all_orgs', 'run_soql_query'])?.toolsets.find(t => t.name === name);
+		const probed = [
+			{ name: 'core', tools: core },
+			{ name: 'orgs', tools: [...core, 'open_org', 'list_all_orgs'] },
+			{ name: 'data', tools: [...core, 'run_soql_query'] },
+		];
+		assert.deepStrictEqual(toolsOf(probed, 'core')?.tools, ['get_username', 'resume_tool_operation']);
+		assert.deepStrictEqual(toolsOf(probed, 'orgs')?.tools, ['list_all_orgs', 'open_org']);
+		assert.deepStrictEqual(toolsOf(probed, 'orgs')?.nonGaTools, ['open_org']);
+		assert.deepStrictEqual(toolsOf(probed, 'data')?.tools, ['run_soql_query']);
+		// core could not be read: its built-in tool names are used instead
+		assert.deepStrictEqual(toolsOf([{ name: 'core', tools: null }, ...probed.slice(1)], 'data')?.tools, ['run_soql_query']);
+		// nothing readable, or only core tools: not a live toolset
+		assert.strictEqual(buildLiveToolsets([{ name: 'data', tools: null }], []), null);
+		assert.ok(buildLiveToolsets([probed[0], { name: 'data', tools: core }], core)?.failedToolsets.includes('data'));
+	});
+
+	test('the help popup says that Run Server is not needed and lists the prerequisites', () => {
+		const titles = MCP_DISCOVER_HELP.sections.map(s => s.title);
+		assert.ok(titles.includes('Run Server is not needed') && titles.includes('What is needed') && titles.includes('If it fails'));
+		assert.ok(MCP_DISCOVER_HELP.sections.every(s => s.text || s.items?.length || s.code));
 	});
 });

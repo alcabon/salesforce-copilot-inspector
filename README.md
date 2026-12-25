@@ -24,7 +24,7 @@ Under **Assets**, click `salesforce-copilot-inspector-<version>.vsix` to downloa
 code --install-extension salesforce-copilot-inspector-<version>.vsix
 
 # concrete example
-code --install-extension salesforce-copilot-inspector-0.4.0.vsix
+code --install-extension salesforce-copilot-inspector-0.5.0.vsix
 ```
 
 Or via the VS Code UI: open the Extensions side-bar (`Ctrl+Shift+P` → **Extensions: Install from VSIX…**) and browse to the downloaded file.
@@ -175,7 +175,7 @@ Checks three locations in priority order:
 | `.vscode/mcp.json` | workspace | VS Code |
 | `~/.claude/mcp.json` | personal | Claude Code (global) |
 
-Each row shows a status indicator, a **workspace** or **personal** scope badge, and a **SHOW** button (if the file exists) to open it directly in the editor. The detected server name, orgs, toolsets, and individual tools are listed under each configured file.
+Each row shows a status indicator, a **workspace** or **personal** scope badge, and a **SHOW** button (if the file exists) to open it directly in the editor. For a configured `@salesforce/mcp` server, **CHECK** verifies the org access and the Node.js version, and **Run Server** starts the server and shows its log. The detected server name, orgs, toolsets, and individual tools are listed under each configured file.
 
 #### Toolsets
 
@@ -183,41 +183,47 @@ Fifteen toolsets are documented with descriptions and tool lists. Non-GA (pilot/
 
 | Toolset | Always on | Description |
 |---|---|---|
-| `core` | ✓ | Org context, metadata retrieval |
-| `orgs` | | Org management (create, delete, open, snapshot) |
-| `deploy-retrieve` | | Deploy and retrieve metadata |
-| `apex` | | Apex development and execution |
-| `data` | | Data queries and manipulation |
-| `sobjects` | | SObject schema inspection |
+| `core` | ✓ | Always-on tools: org username, resume a long operation |
+| `orgs` | | List orgs; create, delete, open and snapshot (non-GA) |
+| `metadata` | | Deploy and retrieve metadata |
+| `data` | | SOQL queries |
+| `users` | | Assign permission sets |
+| `testing` | | Run Apex tests and agent tests |
 | `code-analysis` | | Static analysis with Code Analyzer |
-| `source-tracking` | | Track local vs org differences |
-| `documentation` | | Fetch Salesforce developer docs |
-| `agent` | | AI agent (Agentforce) configuration |
-| `testing` | | Apex test execution and results |
-| `flow` | | Flow building and debugging |
-| `template` | | Project and scratch org templates |
-| `lwc-experts` | | LWC component guidance and SLDS styling |
+| `aura-experts` | | Aura component analysis and migration to LWC |
+| `lwc-experts` | | LWC component guidance, LDS and SLDS styling |
+| `mobile` | | Mobile device features (barcode, biometrics, location…) |
+| `mobile-core` | | Subset of `mobile` |
+| `devops` | | DevOps Center: work items, conflicts, promotion |
 | `enrichment` | | Metadata enrichment for improved LLM context |
+| `experts-validation` | | Production-readiness scoring |
+| `scale-products` | | Apex performance antipatterns |
 
 #### Non-GA Tools (Pilot / Beta)
 
-Thirteen tools across four toolsets are currently in pilot or beta and require the `--allow-non-ga-tools` flag. Check the **--allow-non-ga-tools** checkbox before installing to include them. Checking it automatically pre-selects all non-GA tool checkboxes; unchecking clears them. On load or refresh, if `--allow-non-ga-tools` is already present in the existing config it is restored automatically.
+Thirteen tools of the built-in list, across four toolsets, are in pilot or beta and require the `--allow-non-ga-tools` flag. Check the **--allow-non-ga-tools** checkbox before installing to include them. Checking it automatically pre-selects all non-GA tool checkboxes; unchecking clears them. On load or refresh, if `--allow-non-ga-tools` is already present in the existing config it is restored automatically.
 
 | Tool | Toolset |
 |---|---|
 | `create_scratch_org`, `delete_org`, `open_org`, `create_org_snapshot` | `orgs` |
-| `create-custom-rule`, `generate_xpath_prompt` | `code-analysis` |
+| `create_custom_rule`, `get_ast_nodes_to_generate_xpath` | `code-analysis` |
 | `explore_slds_blueprints`, `guide_slds_blueprints`, `guide_utam_generation`, `guide_slds_styling`, `explore_slds_styling`, `orchestrate_lwc_slds2_uplift` | `lwc-experts` |
 | `enrich_metadata` | `enrichment` |
 
 #### Install buttons
 
-Requires an active default org (`sf org display`). The detected username is embedded in the generated JSON config. Two install targets are supported:
+Requires a default org (`sf config get target-org`). Its username is embedded in the generated JSON config. Two install targets are supported:
 
 - **Install for Workspace (VS Code)** — creates or updates `.vscode/mcp.json` using the VS Code `servers` format (includes `type: "stdio"`).
 - **Install for Workspace (Claude Code)** — creates or updates `.mcp.json` using the Claude Code `mcpServers` format.
 
-Both merge with any existing content in the target file.
+Both keep the other servers of the target file. A file that is not valid JSON is reported and left untouched.
+
+Each button has a **Help** button that explains its treatment, and every step appears in the **Installation log** under the buttons: selection, `sf` commands, default org, access check, file written. Access to the org is verified with `sf org auth show-access-token --target-org <username> --json`, because `sf org display` now redacts the token. The token is never displayed, logged or saved. If the session cannot be refreshed, the log shows a warning and the file is still written.
+
+#### Toolsets from server
+
+**⟳ from server** replaces the built-in toolset list with the one read from the `@salesforce/mcp` server on your machine (1 to 2 minutes). It starts its own temporary servers, so **Run Server** is not needed. It needs Node.js, `npx`, and access to the npm registry the first time. **Test** checks each prerequisite and your default org; **Help** explains the treatment. If it fails, the failed prerequisite and the reason are shown and the built-in list stays in place.
 
 #### Refresh
 
@@ -247,9 +253,10 @@ Results appear in a table with error/warning counts per skill. Click any row to 
 A full editor panel that browses the [forcedotcom/sf-skills](https://github.com/forcedotcom/sf-skills) repository live from GitHub.
 
 - **Search** skills by name or description.
+- **All / Installed** toggle: list every skill of the library, or only the ones installed in the workspace or your user profile. It combines with the search.
 - **Expand** any row to see the full description, reference files, and asset files.
 - **Install** a skill into `.github/skills/` (workspace) or `~/.copilot/skills/` (personal) with a single click. `SKILL.md` is installed with its `references/` and `assets/` folders; binary assets are copied byte-for-byte.
-- **Install Selected**: tick several skills (the header checkbox ticks the skills matching the current search) and install them in one batch. The install location is asked once; a cancellable progress notification shows each skill, and a summary reports what was installed. Failed skills stay ticked so you can retry.
+- **Install Selected**: tick several skills (the header checkbox ticks the skills currently listed) and install them in one batch. The install location is asked once; a cancellable progress notification shows each skill, and a summary reports what was installed. Failed skills stay ticked so you can retry.
 - **Check** validates a locally installed copy and shows the result inline in the detail row.
 - **✓ Validate Installed** runs all installed skills through the Skill Validation Report at once.
 - **↻ Refresh** reloads the list and re-reads the disk, so skills deleted since the last load lose their `✓ installed` badge.
@@ -297,8 +304,9 @@ Everything is read locally, nothing is sent anywhere:
 ## Requirements
 
 - VS Code 1.120 or later.
-- An internet connection is required for the Salesforce Skills Library and the Salesforce Skills Pack installer (both fetch from GitHub). All other checks run entirely offline.
+- An internet connection is required for the Salesforce Skills Library and the Salesforce Skills Pack installer (both fetch from GitHub), and for the MCP tab actions that contact your org or the npm registry (install, CHECK, Run Server, ⟳ from server, Test). The checks of the Checks tab run entirely offline.
 - **To use the Salesforce MCP server**: Node.js ≥ 20.19.0 or ≥ 22.12.0 is required by `@salesforce/mcp`. Node.js v20.18.x and earlier are **not** supported — the MCP tab's CHECK button will report the exact version mismatch.
+- **To verify org access from the MCP tab**: a Salesforce CLI that has the `sf org auth show-access-token` command (run `sf update` if it is missing).
 
 ---
 
@@ -311,7 +319,7 @@ npm install
 npm run package
 ```
 
-This produces `salesforce-copilot-inspector-<version>.vsix` in the project root (e.g. `salesforce-copilot-inspector-0.4.0.vsix`).
+This produces `salesforce-copilot-inspector-<version>.vsix` in the project root (e.g. `salesforce-copilot-inspector-0.5.0.vsix`).
 
 ---
 
@@ -338,7 +346,7 @@ Three equivalent methods — pick whichever fits your workflow.
 code --install-extension salesforce-copilot-inspector-<version>.vsix
 
 # concrete example
-code --install-extension salesforce-copilot-inspector-0.4.0.vsix
+code --install-extension salesforce-copilot-inspector-0.5.0.vsix
 ```
 
 The `code` CLI is bundled with VS Code. On Windows it may need to be added to `PATH` via **Command Palette → Shell Command: Install 'code' command in PATH**.
@@ -374,7 +382,7 @@ Press **F5** in VS Code to launch an Extension Development Host with the extensi
 ### Run tests
 
 ```bash
-npm test             # compile + lint, then run all 56 tests inside VS Code test host
+npm test             # compile + lint, then run all 101 tests inside VS Code test host
 npm run test         # identical — npm test is a built-in alias for npm run test
 ```
 

@@ -61,7 +61,7 @@ Create or open `.vscode/mcp.json` in the workspace root and paste:
         "-y",
         "@salesforce/mcp",
         "--orgs",     "user@org.com",
-        "--toolsets", "core,apex,deploy-retrieve"
+        "--toolsets", "data,metadata,testing"
       ]
     }
   }
@@ -344,7 +344,7 @@ Opens the VS Code MCP server marketplace ([marketplace.visualstudio.com](https:/
         "-y",
         "@salesforce/mcp",
         "--orgs",        "user@myorg.com",
-        "--toolsets",    "core,apex,deploy-retrieve",
+        "--toolsets",    "data,metadata,testing",
         "--allow-non-ga-tools"
       ]
     }
@@ -364,7 +364,7 @@ Opens the VS Code MCP server marketplace ([marketplace.visualstudio.com](https:/
         "-y",
         "@salesforce/mcp",
         "--orgs",     "user@myorg.com",
-        "--toolsets", "core,apex,deploy-retrieve"
+        "--toolsets", "data,metadata,testing"
       ]
     }
   }
@@ -384,21 +384,21 @@ Opens the VS Code MCP server marketplace ([marketplace.visualstudio.com](https:/
 
 | Toolset | Typical use |
 |---|---|
-| `core` | Always-on — org context, metadata retrieval |
-| `apex` | Write, execute, and debug Apex code |
-| `deploy-retrieve` | Push/pull metadata between local and org |
-| `data` | SOQL queries and record manipulation |
-| `sobjects` | Inspect SObject schema |
-| `testing` | Run Apex tests, read results |
-| `documentation` | Fetch Salesforce developer docs |
-| `agent` | Configure Agentforce agents |
-| `flow` | Build and debug Flows |
-| `lwc-experts` | LWC guidance and SLDS styling |
+| `core` | Always-on tools: org username, resume a long operation |
+| `orgs` | List orgs; create, delete, open and snapshot (non-GA) |
+| `metadata` | Deploy and retrieve metadata |
+| `data` | SOQL queries |
+| `users` | Assign permission sets |
+| `testing` | Run Apex tests and agent tests |
 | `code-analysis` | Static analysis with Code Analyzer |
-| `source-tracking` | Diff local vs org |
-| `orgs` | Create/delete/open scratch orgs and snapshots |
-| `template` | Project and scratch-org templates |
-| `enrichment` | Metadata enrichment for better LLM context |
+| `aura-experts` | Aura component analysis and migration to LWC |
+| `lwc-experts` | LWC component guidance, LDS and SLDS styling |
+| `mobile` | Mobile device features (barcode, biometrics, location…) |
+| `mobile-core` | Subset of `mobile` |
+| `devops` | DevOps Center: work items, conflicts, promotion |
+| `enrichment` | Metadata enrichment for improved LLM context |
+| `experts-validation` | Production-readiness scoring |
+| `scale-products` | Apex performance antipatterns |
 
 ---
 
@@ -445,11 +445,16 @@ The **MCP tab** in the Salesforce Github Inspector sidebar provides a GUI for th
 | Install / reconfigure for Claude Code | Select toolsets → **Install for Workspace (Claude Code)** |
 | Enable non-GA tools | Check **--allow-non-ga-tools** before installing |
 | Refresh detection | Click **↻** next to the Configuration heading |
+| Understand what an install button does | Click **Help** next to the button |
+| Follow an installation step by step | Read the **Installation log** under the install buttons |
 | Read live toolsets from the installed server | Click **⟳ from server** next to the Toolsets heading |
+| Check what **⟳ from server** needs | Click **Test** next to it |
 
 ### Built-in catalog vs. live discovery
 
-The Toolsets list defaults to a **built-in catalog** bundled with the extension. Click **⟳ from server** to replace it with the toolsets, tools and GA/non-GA status read from the `@salesforce/mcp` server **actually installed on your machine** (via `npx -y @salesforce/mcp`). This requires a default org (`sf org display`) and can take ~30s the first time while `npx` downloads the package.
+The Toolsets list defaults to a **built-in catalog** bundled with the extension. Click **⟳ from server** to replace it with the toolsets, tools and GA/non-GA status read from the `@salesforce/mcp` server **actually installed on your machine** (via `npx -y @salesforce/mcp`). It takes 1 to 2 minutes, longer the first time while `npx` downloads the package.
+
+It needs Node.js and `npx` on the PATH, and access to the npm registry the first time. It starts its own temporary servers, so **Run Server** is not needed, and no org is contacted. Click **Test** to check each prerequisite (and your default org, needed later to use the tools), or **Help** for details. If it fails, the failed prerequisite and the reason are shown.
 
 How it works: the extension speaks the MCP stdio protocol directly. Because `tools/list` is flat (no toolset grouping or GA flag), the extension probes each toolset individually for membership and diffs a full `--toolsets all` run **with vs. without** `--allow-non-ga-tools` to classify GA vs. non-GA. If discovery fails for any reason, the built-in catalog stays in place. The source indicator under the Toolsets heading shows which list is active (`○ Built-in` / `● Live`).
 
@@ -473,7 +478,8 @@ How it works: the extension speaks the MCP stdio protocol directly. Because `too
 ### Salesforce org not found
 
 ```bash
-sf org display          # confirm a default org is set
+sf org display          # confirm a default org is set (the access token is redacted)
+sf org auth show-access-token --target-org myorg --json   # confirm access; prints a secret, do not share it
 sf org list             # list all authenticated orgs
 sf org login web        # re-authenticate if needed
 ```

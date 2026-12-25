@@ -583,7 +583,7 @@ const PERSONAL_CREATORS: CreatorDef[] = [
 // Salesforce MCP toolsets (from github.com/salesforcecli/mcp)
 // ---------------------------------------------------------------------------
 
-const MCP_TOOLSETS: McpToolset[] = [
+export const MCP_TOOLSETS: McpToolset[] = [
 	{ name: 'core',               alwaysOn: true,  label: 'Core',               description: 'Core DX tools — always enabled.',                                                                                       nonGaTools: [],                                                                                                                                                         tools: ['get_username', 'resume_tool_operation'] },
 	{ name: 'orgs',               alwaysOn: false, label: 'Orgs',               description: 'Org management: list all orgs, plus create/delete/open scratch orgs and snapshots (non-GA).',                           nonGaTools: ['create_scratch_org', 'delete_org', 'open_org', 'create_org_snapshot'],                                                                                    tools: ['list_all_orgs', 'create_scratch_org', 'delete_org', 'open_org', 'create_org_snapshot'] },
 	{ name: 'metadata',           alwaysOn: false, label: 'Metadata',           description: 'Deploy and retrieve metadata between the local project and the Salesforce org.',                                         nonGaTools: [],                                                                                                                                                         tools: ['deploy_metadata', 'retrieve_metadata'] },
@@ -639,6 +639,13 @@ interface JsonRpcMessage {
 	error?: unknown;
 }
 
+/** Progress and result shown under the Toolsets heading of the MCP tab. */
+interface McpDiscoverStatus {
+	state: 'progress' | 'done' | 'error';
+	message: string;
+	checks: McpPrerequisite[];
+}
+
 interface McpDiscoveryResult {
 	toolsets: McpToolset[];
 	nonGaInfo: Record<string, string>;
@@ -646,48 +653,166 @@ interface McpDiscoveryResult {
 	failedToolsets: string[];
 }
 
+/** Why a temporary @salesforce/mcp server gave no tool list, in words the user can act on. */
+export function explainMcpServerFailure(failure: {
+	kind: 'timeout' | 'exit' | 'spawn' | 'protocol';
+	stderr?: string;
+	code?: number | null;
+	seconds?: number;
+}): string {
+	const stderr = redactAccessTokens(failure.stderr ?? '');
+	if (/\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ERR_SOCKET_TIMEOUT)\b/.test(stderr)) {
+		return 'npx could not reach the npm registry to download @salesforce/mcp. Check the network, VPN or proxy.';
+	}
+	if (/\bE40[134]\b/.test(stderr)) {
+		return 'the npm registry refused @salesforce/mcp. Check the registry and login in your .npmrc.';
+	}
+	if (failure.kind === 'timeout') {
+		return `the server did not answer within ${failure.seconds ?? '?'} s. The first start is slow (npx download, VS Code just started): try again in a minute.`;
+	}
+	const lines = stderr.split('\n').map(l => l.trim()).filter(Boolean);
+	const detail = lines.find(l => /\berror\b/i.test(l) && !/Warning/.test(l)) ?? lines.pop() ?? '';
+	const what = failure.kind === 'spawn' ? 'npx could not be started'
+		: failure.kind === 'protocol' ? 'the server refused the MCP handshake'
+		: `the server stopped before answering (exit code ${failure.code ?? '?'})`;
+	return detail ? `${what}: ${detail.slice(0, 300)}` : `${what}.`;
+}
+
+/** @salesforce/mcp needs Node.js ≥20.19.0 or ≥22.12.0. */
+export function isSupportedNodeVersion(version: string): boolean {
+	const m = version.match(/^v?(\d+)\.(\d+)/);
+	if (!m) { return false; }
+	const [major, minor] = [Number(m[1]), Number(m[2])];
+	return (major === 20 && minor >= 19) || major === 21 || (major === 22 && minor >= 12) || major > 22;
+}
+
+/** First line printed by `command`, or null when it cannot be run. */
+function readCommandOutput(command: string, cwd: string): Promise<string | null> {
+	return new Promise((resolve) => {
+		child_process.exec(command, { cwd, timeout: 20000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout.trim().split('\n')[0]));
+	});
+}
+
+export interface McpPrerequisite {
+	id: 'node' | 'npx' | 'server' | 'org';
+	label: string;
+	/** Only `error` prevents reading the toolsets. */
+	state: 'running' | 'ok' | 'warn' | 'error' | 'skipped';
+	detail: string;
+}
+
+type McpToolList = { tools: string[] } | { error: string };
+
+/**
+ * Checks what "⟳ from server" needs: Node.js, npx, and a server that starts and lists its
+ * tools. The default org is optional: listing tools does not contact any org, only using them does.
+ * Returns the GA tool names read from the server, or null when a prerequisite failed.
+ */
+export async function checkMcpPrerequisites(
+	cwd: string,
+	report: (checks: McpPrerequisite[]) => void,
+	withOrg: boolean,
+	deps: {
+		read: (command: string, cwd: string) => Promise<string | null>;
+		list: () => Promise<McpToolList>;
+		sf: SfRunner;
+	} = {
+		read: readCommandOutput,
+		list: () => listMcpServerTools('all', false, cwd, MCP_FIRST_START_TIMEOUT_MS),
+		sf: runSf,
+	},
+): Promise<{ gaTools: string[] | null; checks: McpPrerequisite[] }> {
+	const checks: McpPrerequisite[] = [
+		{ id: 'node',   label: 'Node.js',          state: 'running', detail: 'checking…' },
+		{ id: 'npx',    label: 'npx',              state: 'running', detail: 'checking…' },
+		{ id: 'server', label: 'Temporary server', state: 'running', detail: 'waiting for Node.js and npx…' },
+	];
+	if (withOrg) { checks.push({ id: 'org', label: 'Default org', state: 'running', detail: 'checking…' }); }
+	const set = (id: McpPrerequisite['id'], state: McpPrerequisite['state'], detail: string): void => {
+		Object.assign(checks.find(c => c.id === id) ?? {}, { state, detail });
+		report(checks);
+	};
+	report(checks);
+
+	const orgCheck = async (): Promise<void> => {
+		const org = await getConfiguredOrg(cwd, 'target-org', deps.sf);
+		if (!org) {
+			set('org', 'warn', 'not found with the Salesforce CLI (sf). The list can be read without it, but the tools need one: run "sf config set target-org <alias>".');
+			return;
+		}
+		const access = await checkOrgAccess(org.username, cwd, deps.sf);
+		if (access.state === 'valid') { set('org', 'ok', `${org.username}, access token valid`); }
+		else { set('org', 'warn', `${org.username}: ${access.message}. The list can be read anyway, but the tools need this access.`); }
+	};
+	const serverCheck = async (): Promise<string[] | null> => {
+		const [node, npx] = await Promise.all([deps.read('node --version', cwd), deps.read('npx --version', cwd)]);
+		if (!node) { set('node', 'error', 'not found on the PATH. Install Node.js, then restart VS Code.'); }
+		else if (!isSupportedNodeVersion(node)) { set('node', 'error', `${node} is too old: 20.19.0 or 22.12.0 minimum.`); }
+		else { set('node', 'ok', node); }
+		if (!npx) { set('npx', 'error', 'not found on the PATH. It is installed with Node.js.'); }
+		else { set('npx', 'ok', npx); }
+		if (checks.some(c => c.state === 'error')) {
+			set('server', 'skipped', 'not tested: fix the errors above first.');
+			return null;
+		}
+		set('server', 'running', 'starting @salesforce/mcp… 10 to 30 s, longer the first time.');
+		const started = Date.now();
+		const result = await deps.list();
+		if ('error' in result) { set('server', 'error', result.error); return null; }
+		set('server', 'ok', `started and listed ${result.tools.length} tools in ${Math.round((Date.now() - started) / 1000)} s`);
+		return result.tools;
+	};
+	const [gaTools] = await Promise.all([serverCheck(), withOrg ? orgCheck() : undefined]);
+	return { gaTools, checks };
+}
+
+// The first start may include the npx download, or follow a VS Code restart.
+const MCP_FIRST_START_TIMEOUT_MS = 120000;
+
 // Speak just enough of the MCP stdio protocol to call tools/list once and
-// return the exposed tool names for the given --toolsets selection. Resolves
-// null if the server cannot be started or queried within the timeout.
+// return the exposed tool names for the given --toolsets selection, or the
+// reason why the server could not be started or queried within the timeout.
+// Listing tools contacts no org, so no real org name is needed.
 function listMcpServerTools(
-	org: string,
 	toolsets: string,
 	allowNonGa: boolean,
 	cwd: string,
 	timeoutMs = 60000,
-): Promise<string[] | null> {
+): Promise<McpToolList> {
 	return new Promise((resolve) => {
-		const args = ['-y', '@salesforce/mcp', '--orgs', org, '--toolsets', toolsets];
+		const args = ['-y', '@salesforce/mcp', '--orgs', 'DEFAULT_TARGET_ORG', '--toolsets', toolsets];
 		if (allowNonGa) { args.push('--allow-non-ga-tools'); }
 
 		const isWin = process.platform === 'win32';
 		let child: child_process.ChildProcess;
 		try {
 			// Node refuses to spawn a .cmd shim without a shell on Windows.
-			child = child_process.spawn(isWin ? 'npx.cmd' : 'npx', args, {
-				cwd,
-				windowsHide: true,
-				shell: isWin,
-			});
-		} catch {
-			resolve(null);
+			child = isWin
+				? child_process.spawn(`npx.cmd ${args.join(' ')}`, { cwd, windowsHide: true, shell: true })
+				: child_process.spawn('npx', args, { cwd, windowsHide: true });
+		} catch (e) {
+			resolve({ error: explainMcpServerFailure({ kind: 'spawn', stderr: String(e) }) });
 			return;
 		}
-		if (!child.stdin || !child.stdout) { resolve(null); return; }
+		if (!child.stdin || !child.stdout) { resolve({ error: explainMcpServerFailure({ kind: 'spawn' }) }); return; }
 		const stdin = child.stdin;
 
 		let settled = false;
 		const tools: string[] = [];
 		let buf = '';
+		let stderr = '';
 
-		const finish = (result: string[] | null) => {
+		const finish = (result: McpToolList) => {
 			if (settled) { return; }
 			settled = true;
 			clearTimeout(timer);
 			try { child.kill(); } catch { /* ignore */ }
 			resolve(result);
 		};
-		const timer = setTimeout(() => finish(null), timeoutMs);
+		const timer = setTimeout(
+			() => finish({ error: explainMcpServerFailure({ kind: 'timeout', stderr, seconds: timeoutMs / 1000 }) }),
+			timeoutMs,
+		);
 
 		const send = (msg: JsonRpcMessage) => {
 			try { stdin.write(JSON.stringify(msg) + '\n'); } catch { /* ignore */ }
@@ -695,7 +820,7 @@ function listMcpServerTools(
 
 		const handle = (msg: JsonRpcMessage) => {
 			if (msg.id === 1) {                       // initialize response
-				if (msg.error) { finish(null); return; }
+				if (msg.error) { finish({ error: explainMcpServerFailure({ kind: 'protocol', stderr: JSON.stringify(msg.error) }) }); return; }
 				send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 				send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
 			} else if (msg.id === 2 && msg.result) {  // tools/list response (paginated)
@@ -704,13 +829,17 @@ function listMcpServerTools(
 				if (r.nextCursor) {
 					send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: { cursor: r.nextCursor } });
 				} else {
-					finish(tools);
+					finish({ tools });
 				}
 			}
 		};
 
-		child.on('error', () => finish(null));
-		child.on('exit', () => finish(tools.length ? tools : null));
+		child.on('error', (e) => finish({ error: explainMcpServerFailure({ kind: 'spawn', stderr: e.message }) }));
+		// 'close' rather than 'exit': the last stderr lines carry the reason.
+		child.on('close', (code) => finish(tools.length ? { tools } : { error: explainMcpServerFailure({ kind: 'exit', stderr, code }) }));
+		stdin.on('error', () => { /* the server is gone: 'close' reports it */ });
+		child.stderr?.setEncoding('utf8');
+		child.stderr?.on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-8000); });
 		child.stdout.setEncoding('utf8');
 		child.stdout.on('data', (chunk: string) => {
 			// MCP stdio framing is newline-delimited JSON; tolerate noise lines.
@@ -754,29 +883,40 @@ async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T)
 // Discover toolsets/tools/GA-status from the installed server. Returns null on
 // total failure (caller then keeps the built-in catalog); on partial failure
 // the toolsets that could not be probed keep their built-in definition.
-async function discoverMcpToolsets(org: string, cwd: string): Promise<McpDiscoveryResult | null> {
-	// Global GA set across every toolset. Run first (sequentially) so the npx
-	// download is cached before the parallel per-toolset probes fan out.
-	const gaAll = await listMcpServerTools(org, 'all', false, cwd);
-	if (!gaAll) { return null; }
-	const gaSet = new Set(gaAll);
-
+// `gaTools` is the tool list of a server started with every toolset and no non-GA tool.
+async function discoverMcpToolsets(gaTools: string[], cwd: string, onProgress: (done: number, total: number) => void): Promise<McpDiscoveryResult | null> {
 	// Per-toolset membership (non-GA tools included so we can classify them).
 	const names = MCP_TOOLSETS.map(t => t.name);
-	const probed = await mapWithConcurrency(names, 4, async (name) => ({
-		name,
-		tools: await listMcpServerTools(org, name, true, cwd),
-	}));
+	let done = 0;
+	const probed = await mapWithConcurrency(names, 4, async (name) => {
+		const result = await listMcpServerTools(name, true, cwd);
+		onProgress(++done, names.length);
+		return { name, tools: 'tools' in result ? result.tools : null };
+	});
+	return buildLiveToolsets(probed, gaTools);
+}
+
+/**
+ * Turns the tool list of each probed toolset into the live catalog, or null when none could be read.
+ * Every server also registers the always-on core tools, so they are listed under `core` only.
+ */
+export function buildLiveToolsets(
+	probed: Array<{ name: string; tools: string[] | null }>,
+	gaTools: string[],
+): McpDiscoveryResult | null {
+	const gaSet = new Set(gaTools);
+	const toolsOf = (name: string): string[] => probed.find(p => p.name === name)?.tools ?? [];
+	const builtInCore = MCP_TOOLSETS.find(t => t.alwaysOn)?.tools ?? [];
+	const coreTools = new Set(toolsOf('core').length > 0 ? toolsOf('core') : builtInCore);
 
 	const failed: string[] = [];
 	const discoveredNonGa: Record<string, string> = {};
 	const toolsets: McpToolset[] = MCP_TOOLSETS.map((base) => {
-		const found = probed.find(p => p.name === base.name);
-		if (!found?.tools || found.tools.length === 0) {
+		const tools = toolsOf(base.name).filter(t => base.alwaysOn || !coreTools.has(t)).sort();
+		if (tools.length === 0) {
 			failed.push(base.name);
 			return base; // keep the built-in definition for this toolset
 		}
-		const tools = [...found.tools].sort();
 		const nonGaTools = tools.filter(t => !gaSet.has(t));
 		for (const t of nonGaTools) { discoveredNonGa[t] = MCP_NONGA_INFO[t] ?? ''; }
 		return { ...base, tools, nonGaTools };
@@ -1050,23 +1190,219 @@ function getPersonalCreatorItems(): CreatorItem[] {
 // MCP configuration checker
 // ---------------------------------------------------------------------------
 
-function getDefaultOrgUsername(cwd: string): Promise<string | null> {
-	return new Promise((resolve) => {
-		const cmd = process.platform === 'win32' ? 'sf.cmd' : 'sf';
-		child_process.exec(`${cmd} org display --json`, { cwd, timeout: 15000 }, (err, stdout) => {
-			const tryParse = (raw: string) => {
-				try {
-					const r = JSON.parse(raw) as { status?: number; result?: { username?: string } };
-					return r.status === 0 ? (r.result?.username ?? null) : null;
-				} catch { return null; }
-			};
-			if (!err) { resolve(tryParse(stdout)); return; }
-			// Fallback: try plain "sf" (might work via npx or PATH without .cmd)
-			child_process.exec('sf org display --json', { cwd, timeout: 15000 }, (err2, stdout2) => {
-				resolve(err2 ? null : tryParse(stdout2));
-			});
-		});
+// ---------------------------------------------------------------------------
+// Salesforce CLI helpers (MCP tab)
+//
+// Since `sf org display` redacts the access token, org access is verified with
+// `sf org auth show-access-token`. That command returns ONLY the token, so the
+// username comes from the CLI's local configuration (target-org + aliases).
+// The token itself is never logged, stored or sent to a webview.
+// ---------------------------------------------------------------------------
+
+export interface SfRunResult {
+	ok: boolean;
+	stdout: string;
+	stderr: string;
+}
+export type SfRunner = (args: string, cwd: string) => Promise<SfRunResult>;
+
+/** Runs `sf <args>`. A shell is used on every platform, so Windows resolves sf.cmd by itself. */
+const runSf: SfRunner = (args, cwd) => new Promise((resolve) => {
+	child_process.exec(`sf ${args}`, { cwd, timeout: 45000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+		resolve({ ok: !err, stdout, stderr: stderr || (err ? err.message : '') });
 	});
+});
+
+/** Masks anything that looks like a Salesforce access token (<org id>!<secret>). */
+export function redactAccessTokens(text: string): string {
+	return text.replace(/\b00D[A-Za-z0-9]{12,15}![^\s"',\\]+/g, '[access token hidden]');
+}
+
+/** True when an org username/alias can be placed between double quotes in a shell command. */
+export function isSafeOrgName(org: string): boolean {
+	return /^[\w.@+][\w.@+ -]*$/.test(org);
+}
+
+function parseSfJson(stdout: string): Record<string, unknown> | null {
+	try {
+		const parsed = JSON.parse(stdout) as unknown;
+		return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+	} catch { return null; }
+}
+
+/** Reads the username behind the configured default org from `sf config get` + `sf alias list` output. */
+export function resolveOrgFromCliOutput(configStdout: string, aliasStdout: string): { username: string; alias?: string } | null {
+	const config = parseSfJson(configStdout)?.result as Array<{ value?: string }> | undefined;
+	const value = Array.isArray(config) ? config[0]?.value : undefined;
+	if (!value) { return null; }
+	const aliases = parseSfJson(aliasStdout)?.result as Array<{ alias?: string; value?: string }> | undefined;
+	const match = Array.isArray(aliases) ? aliases.find(a => a.alias === value) : undefined;
+	return match?.value ? { username: match.value, alias: value } : { username: value };
+}
+
+async function getConfiguredOrg(
+	cwd: string,
+	key: 'target-org' | 'target-dev-hub' = 'target-org',
+	run: SfRunner = runSf,
+): Promise<{ username: string; alias?: string } | null> {
+	const [config, aliases] = await Promise.all([run(`config get ${key} --json`, cwd), run('alias list --json', cwd)]);
+	return resolveOrgFromCliOutput(config.stdout, aliases.stdout);
+}
+
+export interface OrgAccess {
+	/** valid: token refreshed · stale: session could not be refreshed · unsupported: CLI too old · error: no usable authorization */
+	state: 'valid' | 'stale' | 'unsupported' | 'error';
+	message: string;
+}
+
+/**
+ * Interprets `sf org auth show-access-token --json`. The command exits 0 even when the
+ * session could not be refreshed and only adds a warning, so the warnings must be read.
+ */
+export function readOrgAccess(result: SfRunResult): OrgAccess {
+	const json = parseSfJson(result.stdout);
+	const token = (json?.result as { accessToken?: string } | undefined)?.accessToken;
+	if (result.ok && json?.status === 0 && token) {
+		const warnings = Array.isArray(json.warnings) ? json.warnings.map(String) : [];
+		return warnings.some(w => /unable to refresh|may be stale/i.test(w))
+			? { state: 'stale', message: 'the org session could not be refreshed (expired login or no network)' }
+			: { state: 'valid', message: 'access token valid' };
+	}
+	const raw = typeof json?.message === 'string' ? json.message : result.stderr;
+	if (/not a sf command|command .*not found/i.test(raw) && /show-access-token|org[ :]auth/i.test(raw)) {
+		return { state: 'unsupported', message: 'this Salesforce CLI has no "sf org auth show-access-token" command, run "sf update"' };
+	}
+	const text = redactAccessTokens(raw)
+		.split('\n').map(l => l.trim())
+		.filter(l => l && !/^(Parsing --|See more help|Command failed:|\(node:|\(Use `node|»?\s*Warning:)/i.test(l))
+		.join(' ');
+	return { state: 'error', message: text || 'the Salesforce CLI returned no answer' };
+}
+
+async function checkOrgAccess(org: string, cwd: string, run: SfRunner = runSf): Promise<OrgAccess> {
+	if (!isSafeOrgName(org)) { return { state: 'error', message: `invalid org name: ${org}` }; }
+	return readOrgAccess(await run(`org auth show-access-token --target-org "${org}" --json`, cwd));
+}
+
+// ---------------------------------------------------------------------------
+// "Install for Workspace" (MCP tab)
+// ---------------------------------------------------------------------------
+
+export type McpInstallTarget = 'vscode' | 'claudecode';
+
+export interface McpInstallLogEntry {
+	time: number;
+	level: 'title' | 'info' | 'cmd' | 'ok' | 'warn' | 'error';
+	text: string;
+}
+
+const MCP_INSTALL_TARGETS: Record<McpInstallTarget, { label: string; rel: string; key: 'servers' | 'mcpServers'; next: string }> = {
+	vscode: {
+		label: 'Install for Workspace (VS Code)', rel: '.vscode/mcp.json', key: 'servers',
+		next: 'Next: click Start above the server in .vscode/mcp.json, or run "MCP: List Servers" from the Command Palette.',
+	},
+	claudecode: {
+		label: 'Install for Workspace (Claude Code)', rel: '.mcp.json', key: 'mcpServers',
+		next: 'Next: start "claude" in this folder and approve the server, then check it with /mcp.',
+	},
+};
+
+const MCP_SERVER_NAME = 'Salesforce DX';
+
+/**
+ * Adds or replaces the "Salesforce DX" entry in an existing config text (null = no file yet).
+ * Throws when the existing text is not valid, so a broken file is never overwritten.
+ */
+export function mergeMcpConfig(
+	target: McpInstallTarget,
+	existingText: string | null,
+	args: string[],
+): { text: string; replaced: boolean; otherServers: string[]; commentsLost: boolean } {
+	const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+	const key = MCP_INSTALL_TARGETS[target].key;
+	const source = (existingText ?? '').replace(/^\uFEFF/, '');
+	const stripped = stripJsonComments(source);
+	const existing: unknown = stripped.trim() ? JSON.parse(stripped) : {};
+	if (!isObject(existing)) { throw new Error('the file does not contain a JSON object'); }
+	const servers = existing[key] ?? {};
+	if (!isObject(servers)) { throw new Error(`"${key}" is not a JSON object`); }
+
+	const entry = target === 'vscode' ? { type: 'stdio', command: 'npx', args } : { command: 'npx', args };
+	return {
+		text: JSON.stringify({ ...existing, [key]: { ...servers, [MCP_SERVER_NAME]: entry } }, null, 2),
+		replaced: MCP_SERVER_NAME in servers,
+		otherServers: Object.keys(servers).filter(n => n !== MCP_SERVER_NAME),
+		commentsLost: stripped !== source,
+	};
+}
+
+/** Whole treatment behind the two install buttons. Every step is reported through `log`. */
+export async function installMcpServer(
+	root: string,
+	options: { target: McpInstallTarget; toolsets: string[]; tools: string[]; allowNonGa: boolean },
+	log: (level: McpInstallLogEntry['level'], text: string) => void,
+	run: SfRunner = runSf,
+): Promise<{ ok: true; file: string; username: string } | { ok: false; message: string }> {
+	const { target, toolsets, tools, allowNonGa } = options;
+	const { label, rel, key, next } = MCP_INSTALL_TARGETS[target];
+	const fail = (message: string): { ok: false; message: string } => {
+		log('error', `${message} Nothing was written.`);
+		return { ok: false, message };
+	};
+
+	log('title', label);
+	if (toolsets.length === 0 && tools.length === 0) {
+		return fail('Select at least one toolset or tool before installing.');
+	}
+	log('info', `Selection: toolsets ${toolsets.join(', ') || 'none'} · tools ${tools.join(', ') || 'none'} · non-GA tools ${allowNonGa ? 'allowed' : 'not allowed'}`);
+
+	log('cmd', 'sf config get target-org --json');
+	log('cmd', 'sf alias list --json');
+	const org = await getConfiguredOrg(root, 'target-org', run);
+	if (!org) {
+		return fail('No default org found. Set one with "sf config set target-org <alias>", or log in with "sf org login web --set-default".');
+	}
+	log('ok', `Default org: ${org.username}${org.alias ? ` (alias ${org.alias})` : ''}`);
+
+	log('cmd', `sf org auth show-access-token --target-org "${org.username}" --json`);
+	const access = await checkOrgAccess(org.username, root, run);
+	if (access.state === 'error') {
+		return fail(`No access to ${org.username}: ${access.message}${/[.?!]$/.test(access.message) ? '' : '.'}`);
+	}
+	if (access.state === 'valid') {
+		log('ok', 'Access token valid. Its value is not displayed and not written to any file.');
+	} else {
+		log('warn', `Org access not confirmed: ${access.message}. The configuration is written anyway${access.state === 'stale' ? '; if the server cannot connect, run "sf org login web"' : ''}.`);
+	}
+
+	const args = ['-y', '@salesforce/mcp', '--orgs', org.username];
+	if (toolsets.length > 0) { args.push('--toolsets', toolsets.join(',')); }
+	if (tools.length > 0)    { args.push('--tools',    tools.join(',')); }
+	if (allowNonGa)          { args.push('--allow-non-ga-tools'); }
+
+	const file = path.join(root, ...rel.split('/'));
+	try {
+		const existingText = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+		let merged: ReturnType<typeof mergeMcpConfig>;
+		try {
+			merged = mergeMcpConfig(target, existingText, args);
+		} catch (e) {
+			return fail(`${rel} could not be read as JSON (${(e as Error).message}). Fix or delete it, then try again.`);
+		}
+		log('info', existingText === null
+			? `${rel} does not exist: creating it`
+			: `${rel} exists: ${merged.replaced ? 'replacing' : 'adding'} "${MCP_SERVER_NAME}" under "${key}"` +
+			  (merged.otherServers.length ? `, keeping ${merged.otherServers.join(', ')}` : ''));
+		if (merged.commentsLost) { log('warn', `The comments of ${rel} are not preserved.`); }
+		log('info', `Server command: npx ${args.join(' ')}`);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, merged.text, 'utf8');
+	} catch (e) {
+		return fail(`Failed to write ${rel}: ${(e as Error).message}.`);
+	}
+	log('ok', `${rel} written`);
+	log('info', next);
+	return { ok: true, file, username: org.username };
 }
 
 function checkMcpConfig(workspaceRoot?: string): McpFileResult[] {
@@ -1458,10 +1794,16 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 	private _toolsetSource: 'live' | 'builtin' = 'builtin';
 	private _discoveredAt?: number;
 	private _discovering = false;
+	private _discoverStatus: McpDiscoverStatus | null = null;
 	// "Run Server" — manually-launched, long-lived test instances of a
 	// configured @salesforce/mcp server, keyed by the config file's full path.
 	private _runningServers: Map<string, { child: child_process.ChildProcess; intentionalStop: boolean }> = new Map();
 	private _mcpOutput?: vscode.OutputChannel;
+	// "Install for Workspace" log, kept here so it survives a webview reload.
+	private _mcpInstallLog: McpInstallLogEntry[] = [];
+	private _mcpInstalling = false;
+	// Config file written by the last install: the tab restores its selection from it.
+	private _mcpLastInstalled?: string;
 
 	constructor(private readonly _extensionUri: vscode.Uri) {}
 
@@ -1612,14 +1954,21 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 				case 'installMcp':
 					await this._handleInstallMcp(
 						webviewView.webview,
-						data.target as 'vscode' | 'claudecode',
+						data.target as McpInstallTarget,
 						data.toolsets as string[],
 						data.tools as string[],
 						!!data.allowNonGa,
 					);
 					break;
+				case 'clearMcpInstallLog':
+					this._mcpInstallLog = [];
+					this._postMcpInstallLog(webviewView.webview);
+					break;
 				case 'discoverMcpToolsets':
-					await this._handleDiscoverMcp(webviewView.webview);
+					await this._handleDiscoverMcp(webviewView.webview, false);
+					break;
+				case 'testMcpDiscovery':
+					await this._handleDiscoverMcp(webviewView.webview, true);
 					break;
 				case 'ready':
 					await this._sendAll(webviewView.webview);
@@ -1655,6 +2004,10 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 			mcpToolsetSource: this._toolsetSource,
 			mcpDiscoveredAt: this._discoveredAt,
 			mcpRunningPaths: Array.from(this._runningServers.keys()),
+			mcpDiscover: this._discoverStatus,
+			mcpInstallLog: this._mcpInstallLog,
+			mcpInstalling: this._mcpInstalling,
+			mcpLastInstalled: this._mcpLastInstalled,
 		});
 	}
 
@@ -1789,7 +2142,7 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 				for (const srv of Object.values(servers)) {
 					const args = srv.args ?? [];
 					const idx = args.indexOf('--orgs');
-					if (idx !== -1 && args[idx + 1]) { orgArg = args[idx + 1].split(',')[0]; break; }
+					if (idx !== -1 && args[idx + 1]) { orgArg = args[idx + 1].split(',')[0].trim(); break; }
 				}
 			}
 		} catch {
@@ -1797,41 +2150,29 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 		}
 
 		const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
-		const sfCmd = process.platform === 'win32' ? 'sf.cmd' : 'sf';
 
-		// 1. Check org connectivity
-		const orgStatus = await new Promise<{ ok: boolean; label: string }>((resolve) => {
-			const cmd = orgArg
-				? `${sfCmd} org display --target-org ${orgArg} --json`
-				: `${sfCmd} org display --json`;
-			child_process.exec(cmd, { cwd, timeout: 12000 }, (err, stdout) => {
-				if (err) { resolve({ ok: false, label: `org unreachable — ${err.message.split('\n')[0]}` }); return; }
-				try {
-					const r = JSON.parse(stdout) as { status?: number; result?: { connectedStatus?: string } };
-					const s = r.result?.connectedStatus ?? 'unknown';
-					resolve({ ok: r.status === 0, label: `org: ${s}` });
-				} catch {
-					resolve({ ok: false, label: 'org: parse error' });
-				}
-			});
-		});
-		if (!orgStatus.ok) { return reply(false, orgStatus.label); }
+		// The Node.js that runs the server is the one npx finds on the PATH, not the
+		// one embedded in VS Code (process.version).
+		const nodeVersion = readCommandOutput('node --version', cwd);
+
+		// 1. Check org access. @salesforce/mcp also accepts keywords instead of an org name.
+		if (!orgArg || orgArg === 'DEFAULT_TARGET_ORG' || orgArg === 'ALLOW_ALL_ORGS' || orgArg === 'DEFAULT_TARGET_DEV_HUB') {
+			const key = orgArg === 'DEFAULT_TARGET_DEV_HUB' ? 'target-dev-hub' : 'target-org';
+			const configured = await getConfiguredOrg(cwd, key);
+			if (!configured) { return reply(false, `no default org: run "sf config set ${key} <alias>"`); }
+			orgArg = configured.username;
+		}
+		const access = await checkOrgAccess(orgArg, cwd);
+		if (access.state !== 'valid') { return reply(false, `org ${orgArg}: ${access.message}`); }
 
 		// 2. Check Node.js version meets @salesforce/mcp engine requirement (≥20.19.0 or ≥22.12.0).
-		// process.version is the Node that runs the extension host — same Node that will run npx.
-		const nodeVer = process.version; // e.g. "v22.12.0"
-		const mv = nodeVer.match(/^v(\d+)\.(\d+)/);
-		const [nmaj, nmin] = mv ? [+mv[1], +mv[2]] : [0, 0];
-		const nodeOk = (nmaj === 20 && nmin >= 19)
-		            || (nmaj === 21)
-		            || (nmaj === 22 && nmin >= 12)
-		            || nmaj > 22;
-
-		if (!nodeOk) {
+		const nodeVer = await nodeVersion; // e.g. "v22.12.0"
+		if (!nodeVer) { return reply(false, 'Node.js not found on the PATH: npx cannot start @salesforce/mcp'); }
+		if (!isSupportedNodeVersion(nodeVer)) {
 			return reply(false, `Node.js ${nodeVer} — upgrade to ≥20.19.0 or ≥22.12.0 for @salesforce/mcp`);
 		}
 
-		reply(true, `${orgStatus.label} · Node.js ${nodeVer} ✓`);
+		reply(true, `org ${orgArg}: connected · Node.js ${nodeVer} ✓`);
 	}
 
 	// Launch the exact @salesforce/mcp server configured in `filePath` as a
@@ -1997,111 +2338,99 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 		try { entry.child.kill(); } catch { /* ignore */ }
 	}
 
+	private _postMcpInstallLog(webview: vscode.Webview): void {
+		webview.postMessage({ type: 'mcpInstallLog', entries: this._mcpInstallLog, installing: this._mcpInstalling });
+	}
+
 	private async _handleInstallMcp(
 		webview: vscode.Webview,
-		target: 'vscode' | 'claudecode',
+		target: McpInstallTarget,
 		toolsets: string[],
 		tools: string[],
 		allowNonGa: boolean,
 	) {
-		const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-		if (!root) {
-			vscode.window.showErrorMessage('No workspace folder open.');
-			return;
-		}
-
-		if (toolsets.length === 0 && tools.length === 0) {
-			vscode.window.showWarningMessage('Select at least one toolset or tool before installing.');
-			return;
-		}
-
-		const orgUsername = await getDefaultOrgUsername(root);
-		if (!orgUsername) {
-			vscode.window.showErrorMessage(
-				'No default org found. Run "sf org display" in the terminal, or set one with "sf config set target-org <username>".',
-			);
-			return;
-		}
-
-		// Build args array
-		const args: string[] = ['-y', '@salesforce/mcp', '--orgs', orgUsername];
-		if (toolsets.length > 0) { args.push('--toolsets', toolsets.join(',')); }
-		if (tools.length > 0)    { args.push('--tools',    tools.join(',')); }
-		if (allowNonGa)          { args.push('--allow-non-ga-tools'); }
-
-		let targetFile: string;
-		let config: Record<string, unknown>;
-
-		if (target === 'vscode') {
-			targetFile = path.join(root, '.vscode', 'mcp.json');
-			let existing: Record<string, unknown> = {};
-			if (fileExists(targetFile)) {
-				try { existing = JSON.parse(stripJsonComments(fs.readFileSync(targetFile, 'utf8'))); } catch { /* start fresh */ }
-			}
-			const servers = (existing.servers ?? {}) as Record<string, unknown>;
-			servers['Salesforce DX'] = { type: 'stdio', command: 'npx', args };
-			config = { ...existing, servers };
-		} else {
-			targetFile = path.join(root, '.mcp.json');
-			let existing: Record<string, unknown> = {};
-			if (fileExists(targetFile)) {
-				try { existing = JSON.parse(stripJsonComments(fs.readFileSync(targetFile, 'utf8'))); } catch { /* start fresh */ }
-			}
-			const mcpServers = (existing.mcpServers ?? {}) as Record<string, unknown>;
-			mcpServers['Salesforce DX'] = { command: 'npx', args };
-			config = { ...existing, mcpServers };
-		}
-
+		if (this._mcpInstalling) { return; }
+		this._mcpInstalling = true;
+		const log = (level: McpInstallLogEntry['level'], text: string): void => {
+			this._mcpInstallLog = [...this._mcpInstallLog, { time: Date.now(), level, text: redactAccessTokens(text) }].slice(-200);
+			this._postMcpInstallLog(webview);
+		};
 		try {
-			fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-			fs.writeFileSync(targetFile, JSON.stringify(config, null, 2), 'utf8');
-			const rel = path.relative(root, targetFile);
-			vscode.window.showInformationMessage(`✓ Salesforce DX MCP server written to ${rel} (org: ${orgUsername})`);
-			await vscode.window.showTextDocument(vscode.Uri.file(targetFile));
+			const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+			if (!root) {
+				log('error', 'No workspace folder open. Nothing was written.');
+				vscode.window.showErrorMessage('No workspace folder open.');
+				return;
+			}
+			const result = await installMcpServer(root, { target, toolsets, tools, allowNonGa }, log);
+			if (!result.ok) {
+				vscode.window.showErrorMessage(result.message);
+				return;
+			}
+			this._mcpLastInstalled = result.file;
+			vscode.window.showInformationMessage(`✓ Salesforce DX MCP server written to ${path.relative(root, result.file)} (org: ${result.username})`);
+			await vscode.window.showTextDocument(vscode.Uri.file(result.file));
 			await this._sendAll(webview);
 		} catch (e) {
-			vscode.window.showErrorMessage(`Failed to write MCP config: ${String(e)}`);
+			log('error', `Unexpected error: ${String(e)}`);
+			vscode.window.showErrorMessage(`MCP installation: ${redactAccessTokens(String(e))}`);
+		} finally {
+			this._mcpInstalling = false;
+			this._postMcpInstallLog(webview);
 		}
 	}
 
 	// Option C — query the installed @salesforce/mcp server for the live
 	// toolset list, caching the result for the session. Any failure leaves the
-	// built-in MCP_TOOLSETS catalog in place.
-	private async _handleDiscoverMcp(webview: vscode.Webview): Promise<void> {
-		const status = (state: 'progress' | 'done' | 'error', message: string): void => {
-			webview.postMessage({ type: 'mcpDiscoverStatus', state, message });
-		};
-
+	// built-in MCP_TOOLSETS catalog in place and says which prerequisite failed.
+	// With `testOnly`, only the prerequisites (and the default org) are checked.
+	private async _handleDiscoverMcp(webview: vscode.Webview, testOnly: boolean): Promise<void> {
 		if (this._discovering) { return; }
-		const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-		if (!root) { status('error', 'No workspace folder open.'); return; }
-
-		status('progress', 'Resolving default org…');
-		const org = await getDefaultOrgUsername(root);
-		if (!org) {
-			status('error', 'No default org — run "sf org login web" or "sf config set target-org <username>".');
-			return;
-		}
-
 		this._discovering = true;
-		status('progress', `Querying @salesforce/mcp (org: ${org})… first run can take ~30s while npx downloads it.`);
+		let checks: McpPrerequisite[] = [];
+		const status = (state: McpDiscoverStatus['state'], message: string): void => {
+			this._discoverStatus = { state, message, checks };
+			webview.postMessage({ type: 'mcpDiscoverStatus', ...this._discoverStatus });
+		};
 		try {
-			const result = await discoverMcpToolsets(org, root);
-			if (!result) {
-				status('error', 'Could not query the MCP server — keeping the built-in list.');
+			const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+			if (!root) { status('error', 'No workspace folder open.'); return; }
+
+			const testing = testOnly ? 'Testing the prerequisites…' : 'Checking the prerequisites and starting a temporary server…';
+			const result = await checkMcpPrerequisites(root, (c) => { checks = c; status('progress', testing); }, testOnly);
+			if (!result.gaTools) {
+				const failed = checks.filter(c => c.state === 'error').map(c => c.label).join(', ');
+				status('error', testOnly
+					? `Prerequisite failed: ${failed}.`
+					: `Could not read the toolsets, the built-in list is kept. Prerequisite failed: ${failed}.`);
 				return;
 			}
-			this._liveToolsets = result.toolsets;
-			this._liveNonGaInfo = result.nonGaInfo;
+			if (testOnly) {
+				status('done', checks.some(c => c.state === 'warn')
+					? 'Ready: "⟳ from server" can be used. See the warning about the org.'
+					: 'Ready: "⟳ from server" can be used.');
+				return;
+			}
+
+			const reading = (done: number, total: number): void => status('progress', `Reading the toolsets… ${done}/${total}`);
+			reading(0, MCP_TOOLSETS.length);
+			const discovered = await discoverMcpToolsets(result.gaTools, root, reading);
+			if (!discovered) {
+				status('error', 'The server starts, but none of its toolsets could be read in time. The built-in list is kept: try again.');
+				return;
+			}
+			this._liveToolsets = discovered.toolsets;
+			this._liveNonGaInfo = discovered.nonGaInfo;
 			this._toolsetSource = 'live';
 			this._discoveredAt = Date.now();
-			const note = result.failedToolsets.length
-				? ` (${result.failedToolsets.length} kept from built-in: ${result.failedToolsets.join(', ')})`
+			const note = discovered.failedToolsets.length
+				? ` (${discovered.failedToolsets.length} kept from built-in: ${discovered.failedToolsets.join(', ')})`
 				: '';
-			status('done', `Read ${result.probedToolsets} toolset(s) from your installed server.${note}`);
+			checks = [];
+			status('done', `Read ${discovered.probedToolsets} toolset(s) from your installed server.${note}`);
 			await this._sendAll(webview);
 		} catch (e) {
-			status('error', `Discovery failed: ${String(e)}`);
+			status('error', `Could not read the toolsets, the built-in list is kept: ${redactAccessTokens(String(e))}`);
 		} finally {
 			this._discovering = false;
 		}
@@ -2377,6 +2706,7 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       display: flex; align-items: flex-start;
       gap: 7px; padding: 4px 4px; border-radius: 3px;
     }
+    .mcp-file-row .check-name, .mcp-file-row .check-msg { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
     .btn-show-file {
       font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 3px;
       background: transparent; border: 1px solid var(--vscode-button-border, rgba(128,128,128,.4));
@@ -2489,7 +2819,31 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-button-foreground, #fff);
       border: 1px solid var(--vscode-button-border, transparent);
     }
-    .btn-mcp-install:hover { background: var(--vscode-button-hoverBackground, #026ec1); }
+    .btn-mcp-install:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, #026ec1); }
+    .btn-mcp-install:disabled { opacity: .5; cursor: not-allowed; }
+    .mcp-install-item { display: inline-flex; align-items: center; gap: 4px; }
+    .mcp-install-log {
+      margin-top: 8px; border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border, #333);
+      background: var(--vscode-textCodeBlock-background, rgba(0,0,0,.25));
+    }
+    .mcp-install-log-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 3px 8px; font-size: 12px; font-weight: 600;
+      border-bottom: 1px solid var(--vscode-panel-border, #333);
+    }
+    .mcp-install-log-body {
+      max-height: 240px; overflow-y: auto; padding: 5px 8px;
+      font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; line-height: 1.5;
+    }
+    .mcp-log-line { overflow-wrap: anywhere; }
+    .mcp-log-time { opacity: .6; }
+    .mcp-log-line.title { font-weight: 700; }
+    .mcp-log-line.title:not(:first-child) { margin-top: 6px; padding-top: 5px; border-top: 1px dashed var(--vscode-panel-border, #333); }
+    .mcp-log-line.cmd   { color: var(--vscode-textLink-foreground, #4fc1ff); }
+    .mcp-log-line.ok    { color: var(--vscode-testing-iconPassed, #4ec9b0); }
+    .mcp-log-line.warn  { color: var(--vscode-editorWarning-foreground, #cca700); }
+    .mcp-log-line.error { color: var(--vscode-testing-iconFailed, #f48771); }
     .mcp-warn-msg {
       margin-top: 6px; padding: 5px 8px; font-size: 13px; border-radius: 4px;
       background: rgba(240,192,64,.1); border: 1px solid rgba(240,192,64,.35);
@@ -2551,6 +2905,12 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       margin: 4px 0; padding: 4px 8px; font-size: 12px; border-radius: 4px;
       border: 1px solid var(--vscode-panel-border, #333);
     }
+    .mcp-toolset-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; }
+    .mcp-toolset-actions .btn-icon:disabled, .mcp-toolset-actions .btn-help:disabled { opacity: .5; cursor: default; }
+    .mcp-prereq { margin-top: 3px; color: var(--vscode-foreground); overflow-wrap: anywhere; }
+    .mcp-prereq.ok .mcp-prereq-icon    { color: var(--vscode-testing-iconPassed, #4ec9b0); }
+    .mcp-prereq.warn .mcp-prereq-icon  { color: var(--vscode-editorWarning-foreground, #cca700); }
+    .mcp-prereq.error .mcp-prereq-icon { color: var(--vscode-testing-iconFailed, #f48771); }
     .mcp-discover-status.progress { color: var(--vscode-descriptionForeground); }
     .mcp-discover-status.done {
       color: #4ec9b0; background: rgba(78,201,176,.08); border-color: rgba(78,201,176,.35);
@@ -2635,17 +2995,18 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
     const vscode = acquireVsCodeApi();
     let skillCheckCache = {};   // skillName -> { cls, lbl }
     const CATEGORY_HELP = ${JSON.stringify(CATEGORY_HELP).replace(/</g, '\\u003c')};
+    const MCP_DISCOVER_HELP = ${JSON.stringify(MCP_DISCOVER_HELP).replace(/</g, '\\u003c')};
+    const MCP_INSTALL_HELP = ${JSON.stringify(MCP_INSTALL_HELP).replace(/</g, '\\u003c')};
 
     // ── category help popup ───────────────────────────────
     let _helpOpener = null;
     function helpInline(s) {
       return esc(s).replace(/\`([^\`]+)\`/g, '<code>$1</code>');
     }
-    function openHelp(cat, opener) {
-      const help = CATEGORY_HELP[cat];
+    function openHelp(title, help, opener) {
       if (!help) { return; }
       _helpOpener = opener || null;
-      document.getElementById('helpTitle').textContent = cat;
+      document.getElementById('helpTitle').textContent = title;
       let h = '<p class="help-summary">' + helpInline(help.summary) + '</p>';
       for (const sec of help.sections) {
         h += '<div class="help-sec"><h3>' + esc(sec.title) + '</h3>';
@@ -2828,6 +3189,9 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
         (data.mcpRunningPaths || []).forEach(p => {
           _mcpRunCache[p] = { state: 'running', message: _mcpRunCache[p] && _mcpRunCache[p].message || 'Running.' };
         });
+        _mcpInstall = { entries: data.mcpInstallLog || [], installing: !!data.mcpInstalling };
+        _mcpLastInstalled = data.mcpLastInstalled || null;
+        _mcpDiscover = data.mcpDiscover || null;
         renderMcp(data.mcpFiles, data.mcpToolsets, data.mcpNonGaInfo);
       } else if (data.type === 'checkSkillResult') {
         const icon = data.status === 'ok' ? '✓' : data.status === 'warn' ? '⚠' : '✗';
@@ -2860,19 +3224,12 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
         const info = _mcpRunCache[data.path];
         if (info) { info.log = (info.log || '') + data.chunk; }
         appendMcpRunLog(data.path, data.chunk);
+      } else if (data.type === 'mcpInstallLog') {
+        _mcpInstall = { entries: data.entries, installing: data.installing };
+        updateMcpInstallUi();
       } else if (data.type === 'mcpDiscoverStatus') {
-        const st = document.getElementById('mcp-discover-status');
-        if (st) {
-          st.style.display = '';
-          st.className = 'mcp-discover-status ' + data.state;
-          st.textContent = data.message;
-        }
-        // 'done' is followed by a fresh 'data' render; keep the button locked
-        // only while a probe is actually in flight.
-        if (data.state !== 'progress') {
-          const btn = document.getElementById('btnMcpDiscover');
-          if (btn) { btn.disabled = false; btn.textContent = '⟳ from server'; }
-        }
+        _mcpDiscover = { state: data.state, message: data.message, checks: data.checks };
+        updateMcpDiscoverUi();
       }
     });
 
@@ -2953,7 +3310,7 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
         });
       });
       root.querySelectorAll('.btn-help').forEach(btn => {
-        btn.addEventListener('click', () => openHelp(btn.dataset.cat, btn));
+        btn.addEventListener('click', () => openHelp(btn.dataset.cat, CATEGORY_HELP[btn.dataset.cat], btn));
       });
       root.querySelectorAll('.btn-check').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -3016,6 +3373,45 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
     let _mcpSource = 'builtin';
     let _mcpDiscoveredAt = null;
     let _mcpRunCache = {};   // fullPath -> { state: 'idle'|'starting'|'running'|'stopped'|'error', message }
+
+    let _mcpDiscover = null;   // { state, message, checks } of the last "from server" / "Test"
+
+    // Redraws the status under the Toolsets heading and locks its buttons during a run.
+    function updateMcpDiscoverUi() {
+      const st = document.getElementById('mcp-discover-status');
+      if (!st) { return; }
+      const d = _mcpDiscover;
+      const busy = !!d && d.state === 'progress';
+      document.getElementById('btnMcpDiscover').disabled = busy;
+      document.getElementById('btnMcpTest').disabled = busy;
+      st.style.display = d ? '' : 'none';
+      if (!d) { return; }
+      const ICON = { running: '…', ok: '✓', warn: '⚠', error: '✗', skipped: '–' };
+      st.className = 'mcp-discover-status ' + d.state;
+      st.innerHTML = '<div>' + esc(d.message) + '</div>' + (d.checks || []).map(c =>
+        '<div class="mcp-prereq ' + esc(c.state) + '"><span class="mcp-prereq-icon">' + (ICON[c.state] || '') + '</span> <strong>' +
+        esc(c.label) + '</strong>: ' + esc(c.detail) + '</div>').join('');
+    }
+
+    let _mcpInstall = { entries: [], installing: false };   // "Install for Workspace" log
+    let _mcpLastInstalled = null;   // config file written by the last install
+
+    // Redraws the installation log and locks the install buttons while one is running.
+    function updateMcpInstallUi() {
+      document.querySelectorAll('.btn-mcp-install').forEach(b => { b.disabled = _mcpInstall.installing; });
+      const box = document.getElementById('mcp-install-log');
+      if (!box) { return; }
+      const entries = _mcpInstall.entries;
+      box.style.display = entries.length ? '' : 'none';
+      document.getElementById('mcpInstallLogTitle').textContent = 'Installation log' + (_mcpInstall.installing ? ' (running…)' : '');
+      document.getElementById('btnMcpLogClear').disabled = _mcpInstall.installing;
+      const ICON = { title: '▶ ', info: '', cmd: '$ ', ok: '✓ ', warn: '⚠ ', error: '✗ ' };
+      const body = document.getElementById('mcpInstallLogBody');
+      body.innerHTML = entries.map(e =>
+        '<div class="mcp-log-line ' + esc(e.level) + '"><span class="mcp-log-time">' + esc(new Date(e.time).toLocaleTimeString()) + '</span> ' +
+        (ICON[e.level] || '') + esc(e.text) + '</div>').join('');
+      body.scrollTop = body.scrollHeight;
+    }
 
     function mcpRunBadgeParts(info) {
       if (info.state === 'starting') { return { cls: 'starting', icon: '◐', label: 'Starting…' }; }
@@ -3144,15 +3540,25 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
 
       // ── Install buttons ────────────────────────────────
       html += '<div class="mcp-install-bar">';
-      html += '<button class="btn-mcp-install" data-target="vscode"     title="Create or update .vscode/mcp.json">Install for Workspace (VS Code)</button>';
-      html += '<button class="btn-mcp-install" data-target="claudecode" title="Create or update .mcp.json">Install for Workspace (Claude Code)</button>';
+      for (const target of ['vscode', 'claudecode']) {
+        const label = MCP_INSTALL_HELP[target].title;
+        html += '<span class="mcp-install-item">';
+        html += '<button class="btn-mcp-install" data-target="' + target + '" title="Create or update ' + (target === 'vscode' ? '.vscode/mcp.json' : '.mcp.json') + '">' + esc(label) + '</button>';
+        html += '<button class="btn-help" data-mcp-help="' + target + '" title="What does this button do?" aria-label="Help: ' + esc(label) + '">Help</button>';
+        html += '</span>';
+      }
       html += '</div>';
       html += '<div class="mcp-warn-msg" id="mcp-warn-msg"></div>';
+      html += '<div class="mcp-install-log" id="mcp-install-log" style="display:none">';
+      html += '<div class="mcp-install-log-hdr"><span id="mcpInstallLogTitle">Installation log</span>' +
+              '<button class="btn-help" id="btnMcpLogClear" title="Clear the installation log">Clear</button></div>';
+      html += '<div class="mcp-install-log-body" id="mcpInstallLogBody" role="log" aria-live="polite"></div>';
+      html += '</div>';
 
       if (!anyConfigured) {
         html += '<div class="mcp-quickstart">';
         html += 'Check toolsets or individual tools below, then click <em>Install</em>. ';
-        html += 'Requires an active default org (<code>sf org display</code>). ';
+        html += 'Requires an active default org (<code>sf config get target-org</code>). ';
         html += 'See <a href="https://github.com/salesforcecli/mcp#mcp-client-configurations">MCP Client Configurations</a> for other clients. ';
         html += '<a href="https://developer.salesforce.com/docs/platform/lwc/guide/mcp-reference.html">MCP Reference ↗</a>';
         html += '</div>';
@@ -3161,9 +3567,11 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       // ── Toolsets with checkboxes ──────────────────────
       html += '<div class="mcp-section-hdr" style="margin-top:16px">';
       html += '<div class="cat-header" style="margin-top:0;margin-bottom:0">Toolsets</div>';
-      html += '<span style="display:flex;align-items:center;gap:8px">';
+      html += '<span class="mcp-toolset-actions">';
       html += '<a href="https://developer.salesforce.com/docs/platform/lwc/guide/mcp-reference.html" style="font-size:12px;opacity:0.7;text-decoration:none" title="Salesforce MCP Reference">Tools Reference ↗</a>';
       html += '<button class="btn-icon" id="btnMcpDiscover" title="Query your installed @salesforce/mcp server for the live toolset list and GA/non-GA status">⟳ from server</button>';
+      html += '<button class="btn-help" id="btnMcpTest" title="Check what the from server button needs: Node.js, npx, a server that starts, default org">Test</button>';
+      html += '<button class="btn-help" id="btnMcpDiscoverHelp" title="What does from server do, and what does it need?" aria-label="Help: from server">Help</button>';
       html += '</span>';
       html += '</div>';
       // Source indicator — built-in catalog vs. live discovery.
@@ -3171,7 +3579,7 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
         const when = _mcpDiscoveredAt ? new Date(_mcpDiscoveredAt).toLocaleTimeString() : '';
         html += '<div class="mcp-src-note live">● Live — read from your installed @salesforce/mcp' + (when ? ' at ' + esc(when) : '') + '</div>';
       } else {
-        html += '<div class="mcp-src-note">○ Built-in list — click <strong>⟳ from server</strong> to read the live toolsets &amp; GA/non-GA status from your installed @salesforce/mcp.</div>';
+        html += '<div class="mcp-src-note">○ Built-in list — click <strong>⟳ from server</strong> to read the live toolsets &amp; GA/non-GA status from your installed @salesforce/mcp. It starts its own temporary server: <strong>Run Server</strong> is not needed.</div>';
       }
       html += '<div class="mcp-discover-status" id="mcp-discover-status" style="display:none"></div>';
       html += '<p class="create-intro" style="margin-bottom:4px">Check a <strong>toolset</strong> to enable all its tools, or check individual tools for <code style="font-size:12px;background:rgba(0,0,0,.2);padding:1px 4px;border-radius:2px">--tools</code>. Badges mark non-GA tools.</p>';
@@ -3240,16 +3648,16 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       );
 
       // Discover-from-server button (Option C)
-      const discBtn = root.querySelector('#btnMcpDiscover');
-      if (discBtn) {
-        discBtn.addEventListener('click', () => {
-          discBtn.disabled = true;
-          discBtn.textContent = '⟳ querying…';
-          const st = document.getElementById('mcp-discover-status');
-          if (st) { st.style.display = ''; st.className = 'mcp-discover-status progress'; st.textContent = 'Starting…'; }
-          vscode.postMessage({ type: 'discoverMcpToolsets' });
-        });
-      }
+      const startDiscover = (type) => {
+        _mcpDiscover = { state: 'progress', message: 'Starting…', checks: [] };
+        updateMcpDiscoverUi();
+        vscode.postMessage({ type });
+      };
+      root.querySelector('#btnMcpDiscover').addEventListener('click', () => startDiscover('discoverMcpToolsets'));
+      root.querySelector('#btnMcpTest').addEventListener('click', () => startDiscover('testMcpDiscovery'));
+      const discHelp = root.querySelector('#btnMcpDiscoverHelp');
+      discHelp.addEventListener('click', () => openHelp(MCP_DISCOVER_HELP.title, MCP_DISCOVER_HELP, discHelp));
+      updateMcpDiscoverUi();
 
       // SHOW buttons — open file in editor
       root.querySelectorAll('.btn-show-file').forEach(btn => {
@@ -3296,7 +3704,9 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
       });
 
       // Pre-check toolsets/tools from first configured workspace file
-      const configured = files.find(f => f.hasSalesforceMcp && f.scope === 'workspace');
+      // (the file written by the last install wins, so both buttons install the same selection)
+      const wsFiles = files.filter(f => f.hasSalesforceMcp && f.scope === 'workspace');
+      const configured = wsFiles.find(f => f.fullPath === _mcpLastInstalled) || wsFiles[0];
       if (configured && configured.servers.length > 0) {
         const srv = configured.servers[0];
         srv.toolsets.forEach(tsName => {
@@ -3315,13 +3725,7 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
         // Restore --allow-non-ga-tools checkbox from config
         if (srv.allowNonGa) {
           const ngaChk = document.getElementById('chk-allow-non-ga');
-          if (ngaChk) {
-            ngaChk.checked = true;
-            // Also check any non-GA tools that aren't already covered by a toolset
-            root.querySelectorAll('.mcp-tool-chk[data-non-ga="1"]').forEach(tc => {
-              if (!tc.disabled) { tc.checked = true; }
-            });
-          }
+          if (ngaChk) { ngaChk.checked = true; }
         }
       }
 
@@ -3345,13 +3749,19 @@ class CopilotChecksViewProvider implements vscode.WebviewViewProvider {
           const warnEl = document.getElementById('mcp-warn-msg');
           if (checkedToolsets.length === 0 && checkedTools.length === 0) {
             warnEl.textContent = 'Select at least one toolset or tool before installing.';
-            warnEl.style.display = '';
+            warnEl.style.display = 'block';
             return;
           }
           warnEl.style.display = 'none';
           vscode.postMessage({ type: 'installMcp', target: btn.dataset.target, toolsets: checkedToolsets, tools: checkedTools, allowNonGa });
         });
       });
+      root.querySelectorAll('[data-mcp-help]').forEach(btn => {
+        const help = MCP_INSTALL_HELP[btn.dataset.mcpHelp];
+        btn.addEventListener('click', () => openHelp(help.title, help, btn));
+      });
+      document.getElementById('btnMcpLogClear').addEventListener('click', () => vscode.postMessage({ type: 'clearMcpInstallLog' }));
+      updateMcpInstallUi();
     }
 
     // Signal host that the message listener is registered and ready
@@ -3674,6 +4084,22 @@ class SfSkillsPanel {
       border-radius: 4px; outline: none;
     }
     .sf-search:focus { border-color: var(--vscode-focusBorder, #007acc); }
+    /* All / Installed toggle */
+    .sf-view-toggle {
+      display: inline-flex; flex-shrink: 0; overflow: hidden;
+      border: 1px solid var(--vscode-panel-border, #3c3c3c); border-radius: 4px;
+    }
+    .sf-view-btn {
+      font-size: 14px; padding: 4px 12px; border: none; cursor: pointer;
+      background: transparent; color: var(--vscode-descriptionForeground);
+    }
+    .sf-view-btn:hover:not(.active) { background: var(--vscode-list-hoverBackground); color: var(--vscode-foreground); }
+    .sf-view-btn:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007acc); outline-offset: -2px; }
+    .sf-view-btn.active {
+      font-weight: 600;
+      background: var(--vscode-button-background, #0078d4);
+      color: var(--vscode-button-foreground, #fff);
+    }
     .sf-btn-icon {
       background: none; border: none; color: var(--vscode-icon-foreground);
       cursor: pointer; padding: 3px 6px; border-radius: 3px; font-size: 17px;
@@ -3844,6 +4270,10 @@ class SfSkillsPanel {
 
   <div class="sf-toolbar">
     <input class="sf-search" id="sfSearch" type="text" placeholder="Search skills by name or description…">
+    <div class="sf-view-toggle" role="group" aria-label="Skills to show">
+      <button class="sf-view-btn active" data-view="all" aria-pressed="true" title="Show all the skills of the library">All</button>
+      <button class="sf-view-btn" data-view="installed" aria-pressed="false" title="Show only the installed skills">Installed</button>
+    </div>
     <button class="sf-btn-icon" id="sfRefresh" title="Refresh list from GitHub">↻</button>
     <button class="sf-btn-install-sel" id="sfInstallSelected" disabled title="Select skills with the checkboxes first">⬇ Install Selected</button>
     <button class="sf-btn-validate" id="sfValidateAll" title="Validate all installed skills in one report">✓ Validate Installed</button>
@@ -3862,7 +4292,8 @@ class SfSkillsPanel {
     let installedSet = new Set();
     let checkCache = {};   // skillName -> { status, errors, warnings }
     let selectedSet = new Set();   // skill names ticked for bulk install (survives filtering/re-render)
-    let shownSkills = [];          // skills currently rendered (after search filter)
+    let viewMode = 'all';          // 'all' | 'installed' (toolbar toggle, combined with the search)
+    let shownSkills = [];          // skills currently rendered (after toggle + search filter)
     let pendingSet = new Set();    // skills sent to the host and still awaiting their installResult
     let bulkRunning = false;       // an "Install Selected" batch is in progress
     let colWidths = [22, 20, 190, null, 120, 185];   // px per <th>, null = flexible
@@ -3880,8 +4311,18 @@ class SfSkillsPanel {
       if (!installed.length) { return; }
       vscode.postMessage({ type: 'validateAllInstalled', skillNames: installed });
     });
-    document.getElementById('sfSearch').addEventListener('input', e => {
-      renderTable(filterSkills(e.target.value));
+    document.getElementById('sfSearch').addEventListener('input', () => applyFilters());
+    document.querySelectorAll('.sf-view-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.view === viewMode) { return; }
+        viewMode = btn.dataset.view;
+        document.querySelectorAll('.sf-view-btn').forEach(b => {
+          b.classList.toggle('active', b === btn);
+          b.setAttribute('aria-pressed', String(b === btn));
+        });
+        // Nothing loaded yet: keep the loading / error message, skillsList will apply the view.
+        if (allSkills.length) { applyFilters(); }
+      });
     });
     document.getElementById('sfInstallSelected').addEventListener('click', () => installSelected());
 
@@ -3894,7 +4335,7 @@ class SfSkillsPanel {
           for (const name of Object.keys(checkCache)) {
             if (!installedSet.has(name)) { delete checkCache[name]; }
           }
-          renderTable(allSkills);
+          applyFilters();
           break;
         case 'skillDetail':
           detailCache[data.skillName] = data;
@@ -3929,10 +4370,16 @@ class SfSkillsPanel {
         .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
 
+    // Renders the skills matching both the All / Installed toggle and the search box.
+    function applyFilters() {
+      renderTable(filterSkills(document.getElementById('sfSearch').value));
+    }
+
     function filterSkills(q) {
-      if (!q.trim()) return allSkills;
+      const inView = viewMode === 'installed' ? allSkills.filter(s => installedSet.has(s.name)) : allSkills;
+      if (!q.trim()) return inView;
       const lq = q.toLowerCase();
-      return allSkills.filter(s => {
+      return inView.filter(s => {
         if (s.name.toLowerCase().includes(lq)) return true;
         const d = detailCache[s.name];
         return d && d.description && d.description.toLowerCase().includes(lq);
@@ -3944,8 +4391,10 @@ class SfSkillsPanel {
       updateStats();
 
       if (!skills.length) {
+        const noneInstalled = viewMode === 'installed' && !installedSet.size;
         document.getElementById('sfContent').innerHTML =
-          '<div class="sf-error" style="color:var(--vscode-descriptionForeground)">No skills match your search.</div>';
+          '<div class="sf-error" style="color:var(--vscode-descriptionForeground)">' +
+          (noneInstalled ? 'No Salesforce skills installed yet.' : 'No skills match your search.') + '</div>';
         updateSelectionUi();
         return;
       }
@@ -4236,7 +4685,10 @@ class SfSkillsPanel {
     function handleInstallResult(data) {
       pendingSet.delete(data.skillName);
       if (data.success) {
+        const isNew = !installedSet.has(data.skillName);
         installedSet.add(data.skillName);
+        // A batch can install skills hidden by the Installed view: list them as they arrive.
+        if (isNew && viewMode === 'installed') { applyFilters(); }
         // Installed skills drop out of the selection; failed ones stay ticked for a retry.
         if (selectedSet.delete(data.skillName)) {
           const cb = document.querySelector('.sf-check-row[data-skill="' + CSS.escape(data.skillName) + '"]');
@@ -4844,6 +5296,88 @@ export interface CategoryHelp {
 	sections: HelpSection[];
 }
 
+function mcpInstallSteps(file: string, key: string): string[] {
+	return [
+		'Reads the toolsets, tools and `--allow-non-ga-tools` option ticked in this tab. At least one toolset or tool is required.',
+		'Finds the username of your default org with `sf config get target-org --json` and `sf alias list --json`.',
+		'Verifies the access to this org with `sf org auth show-access-token --target-org <username> --json`. Only the validity is used: the token is never displayed, logged or saved.',
+		`Creates ${file}, or updates it: the "Salesforce DX" entry under ${key} is added or replaced, the other servers are kept.`,
+		'Opens the file, refreshes this tab, and shows each step in the Installation log under the buttons.',
+	];
+}
+const MCP_INSTALL_NOT_DONE = [
+	'It does not start the server and does not download `@salesforce/mcp`: `npx` does it at the first start.',
+	'It does not change anything in the org.',
+	'It does not touch the other client\'s file: use both buttons if you work with Copilot and Claude Code.',
+];
+const MCP_INSTALL_FAILURES = [
+	'No default org: run `sf config set target-org <alias>` or `sf org login web --set-default`.',
+	'Org access not confirmed: the login has expired or the network is down. The file is still written; run `sf org login web` before you start the server.',
+	'Command not found: `sf org auth show-access-token` needs a recent Salesforce CLI. Run `sf update`.',
+	'File not valid JSON: nothing is written. Fix the file, then click the button again.',
+	'Your username is written in the file. If you commit it, `DEFAULT_TARGET_ORG` can replace the username so that each developer uses their own default org.',
+];
+
+/** Help popup content for the MCP tab's "⟳ from server" button. */
+export const MCP_DISCOVER_HELP: CategoryHelp & { title: string } = {
+	title: 'Toolsets: from server',
+	summary: 'Replaces the built-in list of toolsets with the one read from the `@salesforce/mcp` server on your machine, so the list matches your version.',
+	sections: [
+		{ title: 'Run Server is not needed', text: 'This button starts its own temporary servers and stops them at the end. It does not use the server started with Run Server, by VS Code or by Claude Code, so you do not have to start one first.' },
+		{ title: 'What is needed', items: [
+			'Node.js 20.19.0 or 22.12.0 minimum, with `npx`, on the PATH.',
+			'Access to the npm registry the first time, because `npx` downloads `@salesforce/mcp`.',
+			'A default org is not needed to read the list. It is needed later, to use the tools.',
+		] },
+		{ title: 'What the button does', items: [
+			'Checks Node.js and `npx`.',
+			'Starts `npx -y @salesforce/mcp --orgs DEFAULT_TARGET_ORG --toolsets all` and asks for its tools. No org is contacted.',
+			'Starts one server per toolset, 4 at a time, to find which tools belong to it and which are non-GA.',
+			'Updates the list below until VS Code is closed. No file is changed.',
+		] },
+		{ title: 'How long it takes', text: 'About 1 to 2 minutes. The first start can take longer: it is stopped after 2 minutes without an answer.' },
+		{ title: 'If it fails', items: [
+			'The built-in list stays in place: you can still select toolsets and install.',
+			'Click Test: it checks each prerequisite, and also your default org, and shows which one fails.',
+			'No answer in time: try again. This is common just after VS Code starts or during the first download.',
+			'npm registry not reached: check the network, VPN or proxy.',
+			'To see the full output, run `npx -y @salesforce/mcp --orgs DEFAULT_TARGET_ORG --toolsets all` in a terminal (Ctrl+C to stop).',
+		] },
+	],
+};
+
+/** Help popup content for the MCP tab's install buttons, keyed by install target. */
+export const MCP_INSTALL_HELP: Record<McpInstallTarget, CategoryHelp & { title: string }> = {
+	vscode: {
+		title: 'Install for Workspace (VS Code)',
+		summary: 'Declares the Salesforce DX MCP server in `.vscode/mcp.json`, so GitHub Copilot can use the selected Salesforce tools in agent mode in this workspace.',
+		sections: [
+			{ title: 'What the button does', items: mcpInstallSteps('`.vscode/mcp.json`', '`servers`') },
+			{ title: 'Written to .vscode/mcp.json', code: '{\n  "servers": {\n    "Salesforce DX": {\n      "type": "stdio",\n      "command": "npx",\n      "args": ["-y", "@salesforce/mcp",\n               "--orgs", "<your username>",\n               "--toolsets", "data,testing"]\n    }\n  }\n}' },
+			{ title: 'What it does not do', items: MCP_INSTALL_NOT_DONE },
+			{ title: 'After the installation', items: [
+				'Click Start above the server in `.vscode/mcp.json`, or run `MCP: List Servers` from the Command Palette. VS Code may ask you to trust the server.',
+				'In Copilot Chat, choose Agent mode and check the tools with the tools picker.',
+			] },
+			{ title: 'If it fails', items: MCP_INSTALL_FAILURES },
+		],
+	},
+	claudecode: {
+		title: 'Install for Workspace (Claude Code)',
+		summary: 'Declares the Salesforce DX MCP server in `.mcp.json` at the workspace root, so Claude Code can use the selected Salesforce tools in this project.',
+		sections: [
+			{ title: 'What the button does', items: mcpInstallSteps('`.mcp.json`', '`mcpServers`') },
+			{ title: 'Written to .mcp.json', code: '{\n  "mcpServers": {\n    "Salesforce DX": {\n      "command": "npx",\n      "args": ["-y", "@salesforce/mcp",\n               "--orgs", "<your username>",\n               "--toolsets", "data,testing"]\n    }\n  }\n}' },
+			{ title: 'What it does not do', items: MCP_INSTALL_NOT_DONE },
+			{ title: 'After the installation', items: [
+				'Start `claude` in this folder and approve the server: project servers stay pending until you approve them.',
+				'Check the connection with `/mcp` in Claude Code, or `claude mcp list` in a terminal.',
+			] },
+			{ title: 'If it fails', items: MCP_INSTALL_FAILURES },
+		],
+	},
+};
+
 /** Help popup content, keyed by the CheckResult category shown in the Checks tab. */
 export const CATEGORY_HELP: Record<string, CategoryHelp> = {
 	'Instructions': {
@@ -5369,7 +5903,7 @@ export function getProjectInitFiles(info: SfdxProjectInfo): ProjectInitFile[] {
 					'Salesforce DX': {
 						type: 'stdio',
 						command: 'npx',
-						args: ['-y', '@salesforce/mcp', '--orgs', 'DEFAULT_TARGET_ORG', '--toolsets', 'sobjects,data,testing,code-analysis,lwc-experts'],
+						args: ['-y', '@salesforce/mcp', '--orgs', 'DEFAULT_TARGET_ORG', '--toolsets', 'data,testing,code-analysis,lwc-experts'],
 					},
 				},
 			}, null, 2) + '\n',

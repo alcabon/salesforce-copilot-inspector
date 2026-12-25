@@ -1,6 +1,6 @@
 # Test Suite — Salesforce Github Inspector
 
-83 tests across 13 suites (the Copilot / Claude Code usage parsers — `extractCopilotSkillReads`, `parseCopilotChatSession`, `parseClaudeTranscriptLine` — are covered in `src/test/extension.test.ts` and not detailed below). All tests run inside the VS Code extension host via `@vscode/test-cli` / `@vscode/test-electron` and target the compiled output at `out/test/**/*.test.js`.
+101 tests across 15 suites (the Copilot / Claude Code usage parsers — `extractCopilotSkillReads`, `parseCopilotChatSession`, `parseClaudeTranscriptLine` — are covered in `src/test/extension.test.ts` and not detailed below). All tests run inside the VS Code extension host via `@vscode/test-cli` / `@vscode/test-electron` and target the compiled output at `out/test/**/*.test.js`.
 
 ```
 npm run compile   # compile TypeScript first
@@ -173,8 +173,44 @@ Covers `readSfdxProjectInfo`, `getProjectInitFiles`, `previewProjectInit` and `c
 | readSfdxProjectInfo reads the API version and the default package directory | `sourceApiVersion` and the `default: true` package directory (trailing `/` removed) |
 | readSfdxProjectInfo reports a non-SFDX folder | no `sfdx-project.json` → `{ isSfdxProject: false }` |
 | files have unique relative paths, no skills, and the project values | no duplicate, absolute, `..` or `\` paths; nothing under `/skills/`; API version and package directory written into `AGENTS.md` and the trigger prompt; `${input:…}` variables kept |
-| JSON files parse and the hook points to generated scripts | `guard.json`, `mcp.json`, `extensions.json` parse; both hook commands reference scripts that are generated; MCP uses `DEFAULT_TARGET_ORG` |
+| JSON files parse and the hook points to generated scripts | `guard.json`, `mcp.json`, `extensions.json` parse; both hook commands reference scripts that are generated; MCP uses `DEFAULT_TARGET_ORG` and only toolsets that exist |
 | preview flags existing files; create never overwrites and ignores unknown paths | an existing `AGENTS.md` is reported and left untouched; only selected files are created; `../outside.txt` is ignored |
+
+---
+
+### MCP install — 10 tests
+
+Covers the treatment behind the MCP tab's two **Install for Workspace** buttons (`installMcpServer` and its helpers). The Salesforce CLI is replaced by a fake runner; files are written to a temp directory.
+
+| Test | What is verified |
+|---|---|
+| resolveOrgFromCliOutput resolves aliases, usernames and a missing default org | username read from `sf config get` + `sf alias list` output |
+| readOrgAccess tells valid, stale, unsupported and failed access apart | the "may be stale" warning is detected although the command succeeds |
+| access tokens are masked and unsafe org names rejected | token redaction; shell metacharacters refused |
+| VS Code: verifies access with show-access-token and writes .vscode/mcp.json | exact `sf` commands and exact file content |
+| Claude Code: writes .mcp.json; the token is in neither the log nor the file | `mcpServers` format, no token leak |
+| a stale session is logged as a warning and the file is still written | warning in the log, install succeeds |
+| no selection, no default org or no authorization: nothing is written | three failures, empty folder |
+| an invalid config file is reported and left untouched | broken JSON is not overwritten |
+| mergeMcpConfig keeps other servers and settings, and replaces its own entry | merge, BOM and comments, wrong shapes rejected |
+| both install buttons have a complete help popup | no empty section |
+
+---
+
+### MCP toolset discovery prerequisites — 8 tests
+
+Covers `checkMcpPrerequisites`, `buildLiveToolsets` and their helpers, behind the MCP tab's **⟳ from server** and **Test** buttons. Commands and the server are replaced by fakes.
+
+| Test | What is verified |
+|---|---|
+| isSupportedNodeVersion follows the @salesforce/mcp requirement | ≥20.19.0 or ≥22.12.0 |
+| everything available: tools are returned and progress is reported | all checks `ok`, first report is `running` |
+| missing or old Node.js, or missing npx: the server is not started | server check `skipped` |
+| no default org is only a warning, and is not checked by "from server" | the org never blocks the discovery |
+| a server that does not start is reported with its reason | reason shown in the server check |
+| explainMcpServerFailure names the network, registry, timeout and exit causes | user-facing reasons |
+| buildLiveToolsets lists the core tools under core only | always-on tools hidden from the other toolsets, also when `core` could not be read; non-GA tools still marked |
+| the help popup says that Run Server is not needed and lists the prerequisites | required sections, none empty |
 
 ---
 
